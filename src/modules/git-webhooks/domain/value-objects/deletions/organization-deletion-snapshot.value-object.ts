@@ -10,6 +10,12 @@ export interface OrganizationDeletionSnapshot {
   /** Whether the inbound webhook deliveries of the organization are ignored. */
   readonly webhooksStopped: boolean;
 
+  /**
+   * The `deleteAt` of the scheduling that stopped the webhooks, while they are stopped and no
+   * tombstone is recorded; null otherwise, and for a stop recorded before it was kept.
+   */
+  readonly stopDeleteAt: Date | null;
+
   /** When the organization was deleted for good: its tombstone, kept for good. */
   readonly deletedAt: Date | null;
 

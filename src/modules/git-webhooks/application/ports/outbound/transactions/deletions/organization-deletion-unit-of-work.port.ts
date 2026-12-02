@@ -19,6 +19,12 @@ export interface OrganizationDeletionUnitOfWork {
    */
   readonly findUnfinishedErasures: (now: Date, limit: number) => Promise<readonly string[]>;
 
+  /**
+   * Lists, across organizations, up to `limit` organizations whose webhooks a scheduling stops,
+   * without tombstone, whose `deleteAt` is at or before `before`, the oldest first.
+   */
+  readonly findReleasableStops: (before: Date, limit: number) => Promise<readonly string[]>;
+
   /** Reads where the recovery of missed deletions stands, all null before its first run. */
   readonly readRecoveryState: () => Promise<DeletedOrganizationsRecoveryState>;
 

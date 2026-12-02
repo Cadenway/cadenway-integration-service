@@ -5,10 +5,11 @@ import { OrganizationDeletion } from './organization-deletion.aggregate.js';
 
 const atelierNord = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b2f';
 const deletedAt = new Date('2027-01-01T10:00:00Z');
+const deleteAt = new Date('2027-01-31T10:00:00Z');
 
 describe('OrganizationDeletion', () => {
   it('stops the webhooks at a newer scheduling and accepts them again at a newer cancellation', () => {
-    const [scheduled, stopped] = OrganizationDeletion.initial(atelierNord).schedule(1);
+    const [scheduled, stopped] = OrganizationDeletion.initial(atelierNord).schedule(1, deleteAt);
     expect(scheduled).toBe('applied');
     expect(stopped.snapshot).toMatchObject({ appliedSequence: 1, webhooksStopped: true });
 
@@ -19,14 +20,14 @@ describe('OrganizationDeletion', () => {
 
   it('ignores a scheduling that arrives after its own cancellation', () => {
     const [, cancelled] = OrganizationDeletion.initial(atelierNord).cancel(2);
-    const [outcome, state] = cancelled.schedule(1);
+    const [outcome, state] = cancelled.schedule(1, deleteAt);
 
     expect(outcome).toBe('stale');
     expect(state.snapshot).toMatchObject({ appliedSequence: 2, webhooksStopped: false });
   });
 
   it('ignores the cancellation of an older deletion after the scheduling of a newer one', () => {
-    const [, rescheduled] = OrganizationDeletion.initial(atelierNord).schedule(3);
+    const [, rescheduled] = OrganizationDeletion.initial(atelierNord).schedule(3, deleteAt);
     const [outcome, state] = rescheduled.cancel(2);
 
     expect(outcome).toBe('stale');
@@ -34,8 +35,8 @@ describe('OrganizationDeletion', () => {
   });
 
   it('treats a redelivered transition as stale', () => {
-    const [, stopped] = OrganizationDeletion.initial(atelierNord).schedule(1);
-    expect(stopped.schedule(1)[0]).toBe('stale');
+    const [, stopped] = OrganizationDeletion.initial(atelierNord).schedule(1, deleteAt);
+    expect(stopped.schedule(1, deleteAt)[0]).toBe('stale');
   });
 
   it('applies the final deletion whatever the sequence applied and drops every later event', () => {
@@ -47,6 +48,7 @@ describe('OrganizationDeletion', () => {
       organizationId: atelierNord,
       appliedSequence: 4,
       webhooksStopped: true,
+      stopDeleteAt: null,
       deletedAt,
       erasedAt: null,
       erasureAttempts: 0,
@@ -54,7 +56,7 @@ describe('OrganizationDeletion', () => {
     });
     expect(deleted.awaitsErasure()).toBe(true);
     expect(deleted.cancel(9)).toEqual(['dropped', deleted]);
-    expect(deleted.schedule(9)).toEqual(['dropped', deleted]);
+    expect(deleted.schedule(9, deleteAt)).toEqual(['dropped', deleted]);
     expect(deleted.delete(5, new Date('2027-02-01T00:00:00Z'))).toEqual(['dropped', deleted]);
   });
 
@@ -107,7 +109,7 @@ describe('OrganizationDeletion', () => {
   it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
     'refuses the deletion sequence %s',
     (sequence) => {
-      expect(() => OrganizationDeletion.initial(atelierNord).schedule(sequence)).toThrow(
+      expect(() => OrganizationDeletion.initial(atelierNord).schedule(sequence, deleteAt)).toThrow(
         InvalidOrganizationDeletionError,
       );
     },
@@ -127,5 +129,47 @@ describe('OrganizationDeletion', () => {
     expect(() => OrganizationDeletion.restore({ ...base, erasureAttempts: -1 })).toThrow(
       InvalidOrganizationDeletionError,
     );
+  });
+
+  it('keeps the deleteAt of the stop and releases it only after a full scan a day after it', () => {
+    const [, stopped] = OrganizationDeletion.initial(atelierNord).schedule(4, deleteAt);
+    expect(stopped.snapshot).toMatchObject({ webhooksStopped: true, stopDeleteAt: deleteAt });
+
+    expect(stopped.releaseExpiredStop(new Date('2027-02-01T09:59:59.999Z'))).toBe(stopped);
+    const released = stopped.releaseExpiredStop(new Date('2027-02-01T10:00:00Z'));
+    expect(released.snapshot).toMatchObject({
+      appliedSequence: 4,
+      webhooksStopped: false,
+      stopDeleteAt: null,
+    });
+    expect(released.releaseExpiredStop(new Date('2027-03-01T00:00:00Z'))).toBe(released);
+    expect(released.schedule(4, deleteAt)[0]).toBe('stale');
+    expect(released.schedule(5, deleteAt)[1].snapshot).toMatchObject({ webhooksStopped: true });
+    const [outcome, deleted] = released.delete(null, deletedAt);
+    expect(outcome).toBe('applied');
+    expect(deleted.snapshot).toMatchObject({
+      webhooksStopped: true,
+      stopDeleteAt: null,
+      deletedAt,
+    });
+  });
+
+  it('keeps no stop once cancelled or deleted, nor on a stored state that breaks it', () => {
+    const [, stopped] = OrganizationDeletion.initial(atelierNord).schedule(1, deleteAt);
+    const [, cancelled] = stopped.cancel(2);
+    const [, deleted] = stopped.delete(2, deletedAt);
+
+    expect(cancelled.snapshot).toMatchObject({ webhooksStopped: false, stopDeleteAt: null });
+    expect(deleted.snapshot.stopDeleteAt).toBeNull();
+    expect(deleted.releaseExpiredStop(new Date('2027-06-01T00:00:00Z'))).toBe(deleted);
+    expect(() =>
+      OrganizationDeletion.restore({ ...cancelled.snapshot, stopDeleteAt: deleteAt }),
+    ).toThrow(InvalidOrganizationDeletionError);
+    expect(() =>
+      OrganizationDeletion.restore({ ...deleted.snapshot, stopDeleteAt: deleteAt }),
+    ).toThrow(InvalidOrganizationDeletionError);
+    // A stop recorded before its deleteAt was kept stays until a cancellation or the deletion.
+    const legacy = OrganizationDeletion.restore({ ...stopped.snapshot, stopDeleteAt: null });
+    expect(legacy.releaseExpiredStop(new Date('2027-06-01T00:00:00Z'))).toBe(legacy);
   });
 });

@@ -1,4 +1,7 @@
-/** Erasures resumed, pages read and tombstones newly recorded by one run of the recovery. */
+/**
+ * Erasures resumed, pages read, tombstones newly recorded and stops released by one run of the
+ * recovery.
+ */
 export interface RecoverDeletedOrganizationsOutput {
   // #region Properties
   /** Unfinished erasures given a new job. */
@@ -9,5 +12,11 @@ export interface RecoverDeletedOrganizationsOutput {
 
   /** Organizations recorded as deleted that were not yet. */
   readonly recorded: number;
+
+  /**
+   * Organizations whose webhooks are accepted again at the end of a full scan, their stop having
+   * outlived its deletion (`OrganizationDeletion.releaseExpiredStop`).
+   */
+  readonly released: readonly string[];
   // #endregion
 }

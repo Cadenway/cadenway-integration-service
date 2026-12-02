@@ -518,7 +518,7 @@ describe('integration-service wiring', () => {
         tableowner: 'integration_migrator',
       })),
     );
-    expect(journal.rows).toEqual([{ applied: 10 }]);
+    expect(journal.rows).toEqual([{ applied: 11 }]);
   });
 
   it('applies nothing when the migrator runs again', async () => {
@@ -527,7 +527,7 @@ describe('integration-service wiring', () => {
     const journal = await migrator.query<{ applied: number }>(
       'select count(*)::int as applied from drizzle.__drizzle_migrations',
     );
-    expect(journal.rows).toEqual([{ applied: 10 }]);
+    expect(journal.rows).toEqual([{ applied: 11 }]);
   });
 
   it('drains link receipts of the previous release from the previous link queue', async () => {
@@ -1643,7 +1643,7 @@ describe('integration-service wiring', () => {
     const journal = await migrator.query<{ applied: number }>(
       'select count(*)::int as applied from drizzle.__drizzle_migrations',
     );
-    expect(journal.rows).toEqual([{ applied: 10 }]);
+    expect(journal.rows).toEqual([{ applied: 11 }]);
   });
 
   it('publishes successive outbox events and remains ready', async () => {

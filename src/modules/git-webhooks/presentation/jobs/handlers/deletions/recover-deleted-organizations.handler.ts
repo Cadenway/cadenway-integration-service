@@ -15,7 +15,7 @@ const scheduleKey = 'every-ten-minutes';
  */
 export class RecoverDeletedOrganizationsJobHandler implements OnApplicationBootstrap {
   // #region Properties
-  /** Reports counts only. */
+  /** Reports counts, and each organization whose webhooks are accepted again, by id. */
   private readonly logger = new Logger(RecoverDeletedOrganizationsJobHandler.name);
   // #endregion
 
@@ -59,6 +59,12 @@ export class RecoverDeletedOrganizationsJobHandler implements OnApplicationBoots
       this.logger.log(
         { jobId: job.id, pages: output.pages, recorded: output.recorded, resumed: output.resumed },
         'Missed organization deletions recorded',
+      );
+    }
+    for (const organizationId of output.released) {
+      this.logger.warn(
+        { jobId: job.id, organizationId },
+        'Webhooks released after a missed deletion cancellation',
       );
     }
   }

@@ -85,6 +85,21 @@ export class InMemoryOrganizationDeletions implements OrganizationDeletionUnitOf
     return Promise.resolve(due.slice(0, limit));
   }
 
+  /** Lists the stops of a scheduling whose `deleteAt` is at or before `before`, the oldest first. */
+  public findReleasableStops(before: Date, limit: number): Promise<readonly string[]> {
+    const releasable = [...this.states.values()]
+      .filter(
+        (state) => state.snapshot.stopDeleteAt !== null && state.snapshot.stopDeleteAt <= before,
+      )
+      .sort(
+        (left, right) =>
+          (left.snapshot.stopDeleteAt?.getTime() ?? 0) -
+          (right.snapshot.stopDeleteAt?.getTime() ?? 0),
+      )
+      .map((state) => state.snapshot.organizationId);
+    return Promise.resolve(releasable.slice(0, limit));
+  }
+
   /** Reads the stored recovery state. */
   public readRecoveryState(): Promise<DeletedOrganizationsRecoveryState> {
     return Promise.resolve(this.recovery);

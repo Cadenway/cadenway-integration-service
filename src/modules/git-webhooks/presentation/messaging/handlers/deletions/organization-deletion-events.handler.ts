@@ -22,6 +22,9 @@ interface DeletionEvent {
 
   /** When organization-service committed the transition. */
   readonly occurredAt: string;
+
+  /** When the organization is to be deleted, on a scheduling only. */
+  readonly deleteAt?: string;
   // #endregion
 }
 
@@ -90,6 +93,7 @@ export class OrganizationDeletionEventsHandler implements OnApplicationBootstrap
         organizationId,
         deletionSequence: event.deletionSequence,
         occurredAt: new Date(event.occurredAt),
+        deleteAt: event.deleteAt === undefined ? null : new Date(event.deleteAt),
       });
     } catch {
       throw new Error('Organization deletion event did not apply.');

@@ -35,6 +35,10 @@ import { DrizzleOrganizationDeletionUnitOfWork } from './drizzle-organization-de
 const project = `cadenway-integration-org-deletion-test-${String(process.pid)}`;
 const atelierNord = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b2f';
 const studioPivot = '019a5f40-2b6d-7e1a-8c3f-5d7e9a1b3c50';
+/** An organization whose cancellation was missed two days after its deletion was due. */
+const missedCancellation = '019a5f40-2b6d-7e1a-8c3f-5d7e9a1b3c70';
+/** An organization whose deletion was due less than a day before the scan. */
+const recentlyDue = '019a5f40-2b6d-7e1a-8c3f-5d7e9a1b3c80';
 const atelierReceiver = '019a700b-1a2b-7c3d-8e4f-5a6b7c8d9e02';
 const pivotReceiver = '019a700b-1a2b-7c3d-8e4f-5a6b7c8d9e12';
 const taskId = '019a700b-1a2b-7c3d-8e4f-5a6b7c8d9e03';
@@ -99,6 +103,7 @@ describe('Organization deletion of Git data', () => {
       organizationId,
       deletionSequence,
       occurredAt: new Date('2027-01-01T10:00:00Z'),
+      deleteAt: kind === 'scheduled' ? new Date('2027-01-31T10:00:00Z') : null,
     });
 
   const admission = (organizationId: string, bindingId: string) =>
@@ -506,12 +511,14 @@ describe('Organization deletion of Git data', () => {
       resumed: 0,
       pages: 2,
       recorded: 1,
+      released: [],
     });
     // Its first erasure job is still queued: the erasure is checked again later.
     await expect(recover.execute(new AbortController().signal)).resolves.toEqual({
       resumed: 0,
       pages: 1,
       recorded: 0,
+      released: [],
     });
     expect(page.mock.calls).toEqual([[null], ['cursor-1'], ['cursor-1']]);
     const state = await query(
@@ -585,5 +592,79 @@ describe('Organization deletion of Git data', () => {
       [ORGANIZATION_ERASURE_QUEUE.name, studioPivot],
     );
     expect(stillQueued.rows).toEqual([{ count: 2 }]);
+  });
+
+  it('accepts again, after a full scan without its tombstone, webhooks stopped a day past their deletion', async () => {
+    const scanStart = new Date('2027-01-05T12:00:00Z');
+    const schedule = (organizationId: string, deleteAt: Date) =>
+      apply.execute({
+        kind: 'scheduled',
+        organizationId,
+        deletionSequence: 1,
+        occurredAt: new Date('2026-12-04T12:00:00Z'),
+        deleteAt,
+      });
+    await schedule(missedCancellation, new Date('2027-01-03T12:00:00Z'));
+    await schedule(recentlyDue, new Date('2027-01-05T00:00:00Z'));
+    await work.saveRecoveryState({
+      cursor: 'cursor-1',
+      lastFullScanAt: new Date('2027-01-03T12:00:00Z'),
+      fullScanStartedAt: null,
+    });
+    const page = vi
+      .fn<DeletedOrganizationsSource['page']>()
+      .mockResolvedValue({ items: [], nextCursor: null });
+    const recover = new RecoverDeletedOrganizations(work, { page }, () => scanStart);
+
+    await expect(recover.execute(new AbortController().signal)).resolves.toMatchObject({
+      pages: 1,
+      recorded: 0,
+      released: [missedCancellation],
+    });
+    expect(page.mock.calls).toEqual([[null]]);
+    const missed = await query(
+      missedCancellation,
+      'select applied_sequence, webhooks_stopped, stop_delete_at from organization_deletions',
+    );
+    expect(missed.rows).toEqual([
+      { applied_sequence: 1, webhooks_stopped: false, stop_delete_at: null },
+    ]);
+    const recent = await query(
+      recentlyDue,
+      'select applied_sequence, webhooks_stopped, stop_delete_at from organization_deletions',
+    );
+    expect(recent.rows).toEqual([
+      {
+        applied_sequence: 1,
+        webhooks_stopped: true,
+        stop_delete_at: new Date('2027-01-05T00:00:00Z'),
+      },
+    ]);
+    const recovery = await query(
+      recentlyDue,
+      'select last_full_scan_at, full_scan_started_at from organization_deletion_recovery',
+    );
+    expect(recovery.rows).toEqual([{ last_full_scan_at: scanStart, full_scan_started_at: null }]);
+  });
+
+  it('still applies a final deletion that arrives after the release of the stop', async () => {
+    await expect(event('deleted', missedCancellation, 1)).resolves.toEqual({
+      outcome: 'applied',
+      erasureEnqueued: true,
+    });
+
+    const state = await query(
+      missedCancellation,
+      `select applied_sequence, webhooks_stopped, stop_delete_at, deleted_at
+         from organization_deletions`,
+    );
+    expect(state.rows).toEqual([
+      {
+        applied_sequence: 1,
+        webhooks_stopped: true,
+        stop_delete_at: null,
+        deleted_at: new Date('2027-01-01T10:00:00Z'),
+      },
+    ]);
   });
 });

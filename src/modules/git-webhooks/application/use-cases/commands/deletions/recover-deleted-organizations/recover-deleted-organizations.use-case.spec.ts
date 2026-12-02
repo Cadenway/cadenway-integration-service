@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import { OrganizationDeletion } from '../../../../../domain/aggregates/deletions/organization-deletion.aggregate.js';
 import type { DeletedOrganizationPage } from '../../../../models/deletions/deleted-organization-page.model.js';
 import type { DeletedOrganizationsSource } from '../../../../ports/outbound/organizations/deletions/deleted-organizations-source.port.js';
 import { ApplyOrganizationDeletionEvent } from '../apply-organization-deletion-event/apply-organization-deletion-event.use-case.js';
@@ -28,7 +29,7 @@ describe('RecoverDeletedOrganizations', () => {
       { items: [{ organizationId: studioPivot, deletedAt }], nextCursor: null },
     ]);
 
-    await expect(run()).resolves.toEqual({ resumed: 0, pages: 2, recorded: 2 });
+    await expect(run()).resolves.toEqual({ resumed: 0, pages: 2, recorded: 2, released: [] });
     expect(page.mock.calls).toEqual([[null], ['cursor-1']]);
     expect(work.recovery).toEqual({
       cursor: 'cursor-1',
@@ -97,7 +98,7 @@ describe('RecoverDeletedOrganizations', () => {
     ]);
     work.recovery = { cursor: 'stale', lastFullScanAt: start, fullScanStartedAt: null };
 
-    await expect(run()).resolves.toEqual({ resumed: 0, pages: 2, recorded: 1 });
+    await expect(run()).resolves.toEqual({ resumed: 0, pages: 2, recorded: 1, released: [] });
     expect(page.mock.calls).toEqual([['stale'], [null]]);
     expect(work.recovery).toEqual({ cursor: null, lastFullScanAt: start, fullScanStartedAt: null });
   });
@@ -110,6 +111,7 @@ describe('RecoverDeletedOrganizations', () => {
       organizationId: atelierNord,
       deletionSequence: 2,
       occurredAt: deletedAt,
+      deleteAt: null,
     });
     work.running.add(atelierNord);
 
@@ -164,5 +166,82 @@ describe('RecoverDeletedOrganizations', () => {
 
     await expect(run()).rejects.toThrow('The deleted organizations export is unavailable.');
     expect(work.recovery.cursor).toBe('cursor-1');
+  });
+
+  it('accepts the webhooks again at the end of a full scan when their stop outlived its deletion by a day', async () => {
+    const { work, run } = setup([{ items: [], nextCursor: null }]);
+    const [, expired] = OrganizationDeletion.initial(atelierNord).schedule(
+      3,
+      new Date('2026-11-30T11:00:00Z'),
+    );
+    const [, recent] = OrganizationDeletion.initial(studioPivot).schedule(
+      1,
+      new Date('2026-12-01T13:00:00Z'),
+    );
+    work.states.set(atelierNord, expired);
+    work.states.set(studioPivot, recent);
+
+    await expect(run()).resolves.toEqual({
+      resumed: 0,
+      pages: 1,
+      recorded: 0,
+      released: [atelierNord],
+    });
+    expect(work.states.get(atelierNord)?.snapshot).toMatchObject({
+      appliedSequence: 3,
+      webhooksStopped: false,
+      stopDeleteAt: null,
+    });
+    expect(work.states.get(studioPivot)?.snapshot).toMatchObject({ webhooksStopped: true });
+    expect(work.recovery).toEqual({ cursor: null, lastFullScanAt: start, fullScanStartedAt: null });
+  });
+
+  it('dates the release from the start of a full scan begun in an earlier run', async () => {
+    const { work, run } = setup([{ items: [], nextCursor: null }]);
+    const startedEarlier = new Date('2026-12-01T10:00:00Z');
+    work.recovery = { cursor: 'scan-7', lastFullScanAt: null, fullScanStartedAt: startedEarlier };
+    const [, stopped] = OrganizationDeletion.initial(atelierNord).schedule(
+      1,
+      new Date('2026-11-30T11:00:00Z'),
+    );
+    work.states.set(atelierNord, stopped);
+
+    await expect(run()).resolves.toMatchObject({ released: [] });
+    expect(work.states.get(atelierNord)?.snapshot.webhooksStopped).toBe(true);
+    expect(work.recovery).toEqual({
+      cursor: 'scan-7',
+      lastFullScanAt: startedEarlier,
+      fullScanStartedAt: null,
+    });
+  });
+
+  it('releases no stop outside a finished full scan, nor one the scan found deleted', async () => {
+    const [, expired] = OrganizationDeletion.initial(atelierNord).schedule(
+      1,
+      new Date('2026-11-01T09:00:00Z'),
+    );
+    const incremental = setup([{ items: [], nextCursor: null }]);
+    incremental.work.recovery = { cursor: 'tail', lastFullScanAt: start, fullScanStartedAt: null };
+    incremental.work.states.set(atelierNord, expired);
+    await expect(incremental.run()).resolves.toMatchObject({ released: [] });
+
+    const unfinished = setup(
+      Array.from({ length: 20 }, (_, index) => ({
+        items: [],
+        nextCursor: `scan-${String(index + 1)}`,
+      })),
+    );
+    unfinished.work.states.set(atelierNord, expired);
+    await expect(unfinished.run()).resolves.toMatchObject({ pages: 20, released: [] });
+    expect(unfinished.work.recovery.fullScanStartedAt).toEqual(start);
+
+    const full = setup([{ items: [{ organizationId: atelierNord, deletedAt }], nextCursor: null }]);
+    full.work.states.set(atelierNord, expired);
+    await expect(full.run()).resolves.toMatchObject({ recorded: 1, released: [] });
+    expect(full.work.states.get(atelierNord)?.snapshot).toMatchObject({
+      webhooksStopped: true,
+      stopDeleteAt: null,
+      deletedAt,
+    });
   });
 });

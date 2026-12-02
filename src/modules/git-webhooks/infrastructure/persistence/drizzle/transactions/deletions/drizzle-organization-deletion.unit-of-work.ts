@@ -4,7 +4,7 @@ import type {
   SystemTransactionRunner,
   TenantTransactionRunner,
 } from '@cadenway/nest-common/database';
-import { and, isNotNull, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, eq, isNotNull, isNull, lte, or, sql } from 'drizzle-orm';
 
 import type { DeletedOrganizationsRecoveryState } from '../../../../../application/models/deletions/deleted-organizations-recovery-state.model.js';
 import type { OrganizationDeletionStore } from '../../../../../application/models/deletions/organization-deletion-store.model.js';
@@ -87,6 +87,33 @@ export class DrizzleOrganizationDeletionUnitOfWork implements OrganizationDeleti
             sql`${organizationDeletions.erasureNextAttemptAt} asc nulls first`,
             organizationDeletions.organizationId,
           )
+          .limit(limit);
+        return rows.map((row) => row.organizationId);
+      },
+      { readOnly: true },
+    );
+  }
+
+  /**
+   * Lists the stops of a scheduling without tombstone whose `deleteAt` is at or before `before`,
+   * the oldest first, through their partial index. Reads without lock: the recovery locks each one
+   * in its tenant transaction and checks it again.
+   */
+  public findReleasableStops(before: Date, limit: number): Promise<readonly string[]> {
+    return this.system.run(
+      async (scope) => {
+        const rows = await scope.db
+          .select({ organizationId: organizationDeletions.organizationId })
+          .from(organizationDeletions)
+          .where(
+            and(
+              isNotNull(organizationDeletions.stopDeleteAt),
+              lte(organizationDeletions.stopDeleteAt, before),
+              eq(organizationDeletions.webhooksStopped, true),
+              isNull(organizationDeletions.deletedAt),
+            ),
+          )
+          .orderBy(organizationDeletions.stopDeleteAt, organizationDeletions.organizationId)
           .limit(limit);
         return rows.map((row) => row.organizationId);
       },

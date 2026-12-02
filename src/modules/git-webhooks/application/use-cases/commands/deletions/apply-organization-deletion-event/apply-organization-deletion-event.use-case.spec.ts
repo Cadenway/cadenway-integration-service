@@ -9,7 +9,13 @@ function setup() {
   const work = new InMemoryOrganizationDeletions();
   const apply = new ApplyOrganizationDeletionEvent(work);
   const event = (kind: 'scheduled' | 'cancelled' | 'deleted', deletionSequence: number) =>
-    apply.execute({ kind, organizationId: atelierNord, deletionSequence, occurredAt });
+    apply.execute({
+      kind,
+      organizationId: atelierNord,
+      deletionSequence,
+      occurredAt,
+      deleteAt: kind === 'scheduled' ? new Date('2027-01-31T10:00:00Z') : null,
+    });
   const stopped = () => work.states.get(atelierNord)?.snapshot.webhooksStopped;
   return { work, event, stopped };
 }

@@ -119,6 +119,7 @@ describe('OrganizationDeletionEventsHandler', () => {
           organizationId: atelierNord,
           deletionSequence: 1,
           occurredAt: new Date('2026-12-02T10:00:00Z'),
+          deleteAt: new Date('2027-01-01T10:00:00Z'),
         },
       ],
       [
@@ -127,6 +128,7 @@ describe('OrganizationDeletionEventsHandler', () => {
           organizationId: atelierNord,
           deletionSequence: 2,
           occurredAt: new Date('2026-12-05T08:30:00Z'),
+          deleteAt: null,
         },
       ],
       [
@@ -135,6 +137,7 @@ describe('OrganizationDeletionEventsHandler', () => {
           organizationId: atelierNord,
           deletionSequence: 4,
           occurredAt: new Date('2027-01-01T10:00:00Z'),
+          deleteAt: null,
         },
       ],
     ]);
