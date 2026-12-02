@@ -94,6 +94,8 @@ each value comes from on a server.
 | `NATS_USER`, `NATS_PASSWORD`                          | The service           | User `integration` and its password; inbox prefix `_INBOX.integration`                                                                                           |
 | `INTERNAL_TOKEN_ISSUER`, `INTERNAL_TOKEN_PRIVATE_JWK` | Nothing yet           | `integration-service` and its private key, to sign its calls once the first one is written                                                                       |
 | `TASK_SERVICE_URL`                                    | Nothing yet           | The service it calls; `http://localhost:3013` locally                                                                                                            |
+| `INTEGRATION_ORGANIZATION_DELETION_ENABLED`           | The service           | `false` by default; see [Organization deletion](#organization-deletion)                                                                                          |
+| `ORGANIZATION_SERVICE_URL`                            | The service           | Origin of organization-service for the recovery of missed deletions; `http://localhost:3011` locally                                                             |
 
 ### Git link rollout
 
@@ -109,6 +111,27 @@ The signing variables join `src/config/app-config.ts` with the first call, as
 `internalTokenSignerConfigShape` of the kit: `.env.example` cannot carry a private key, and a fresh
 `pnpm start:dev` must start from it. Until then the private key stays commented out there; put a
 workstation key (`INTEGRATION_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK` of the command below) in `.env`.
+
+### Organization deletion
+
+`INTEGRATION_ORGANIZATION_DELETION_ENABLED` (default `false`) turns on the three durable consumers
+of the deletion events of organization-service and the ten-minute recovery of missed deletions;
+with it on, `ORGANIZATION_SERVICE_URL` and `INTERNAL_TOKEN_PRIVATE_JWK` are required. The erasure
+and recovery workers run whatever the flag, so queued jobs drain. Turn it on only once:
+
+- the broker grants the `integration` user, for each handler `organization-deletion-scheduled`,
+  `organization-deletion-cancelled` and `organization-deleted` on the subjects
+  `evt.organization.deletion-scheduled.v1`, `evt.organization.deletion-cancelled.v1` and
+  `evt.organization.deleted.v1`, the `CONSUMER.CREATE` (with its filter subject), `CONSUMER.INFO`,
+  `CONSUMER.MSG.NEXT` and `ACK` subjects of the durable `integration-service__<handler>`, as for
+  `integration-service__purge-task-git-links`. `compose.dev.yaml` already allows them locally;
+- organization-service trusts the public key of the issuer `integration-service` for
+  `GET /internal/v1/deleted-organizations`.
+
+The signing credentials of the receivers of an erased organization stay in `GIT_WEBHOOK_RECEIVERS`,
+which the service cannot change: the erasure removes their registration, so every delivery they sign
+is refused, and logs a warning naming their binding IDs. Remove those entries from the deployment
+configuration.
 
 ### Calling the service locally
 

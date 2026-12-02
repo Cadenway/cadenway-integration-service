@@ -22,6 +22,7 @@ import type { NextFunction, Request, Response } from 'express';
 import { appConfigSchema } from './config/app-config.js';
 import type { AppConfig } from './config/app-config.js';
 import {
+  DELETED_ORGANIZATIONS_RECOVERY_QUEUE,
   GIT_DISPATCH_QUEUE,
   GIT_HEAD_CHECKS_QUEUE,
   GIT_LINK_DISPATCH_QUEUE,
@@ -29,6 +30,7 @@ import {
   GIT_LINK_MAINTENANCE_QUEUE,
   GIT_MERGE_INTENT_QUEUE,
   GIT_PURGE_QUEUE,
+  ORGANIZATION_ERASURE_QUEUE,
 } from './config/job-queues.js';
 import { GitWebhooksModule } from './modules/git-webhooks/git-webhooks.module.js';
 import { PlatformModule } from './modules/platform/platform.module.js';
@@ -110,6 +112,8 @@ import { PlatformModule } from './modules/platform/platform.module.js';
           GIT_MERGE_INTENT_QUEUE,
           GIT_HEAD_CHECKS_QUEUE,
           GIT_LINK_MAINTENANCE_QUEUE,
+          ORGANIZATION_ERASURE_QUEUE,
+          DELETED_ORGANIZATIONS_RECOVERY_QUEUE,
         ],
         capabilities: ['producer', 'worker', 'scheduler'],
         poolSize: 2,

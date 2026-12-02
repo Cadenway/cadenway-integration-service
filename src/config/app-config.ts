@@ -74,6 +74,11 @@ const gitWebhookReceiversSchema = z
  * calls of this service to task-service. A signing key and Task URL are required when a Git
  * webhook receiver is configured.
  *
+ * `INTEGRATION_ORGANIZATION_DELETION_ENABLED` (default `false`) turns on the consumers of the three
+ * deletion events of organization-service, the erasure of deleted organizations and the recovery
+ * of missed deletions, which reads `ORGANIZATION_SERVICE_URL` with the same signing key: both are
+ * then required. Turn it on only once the broker grants the three durable consumers.
+ *
  * @type {BaseConfig & DatabaseConfig & MessagingConfig & InternalTokenVerifierConfig}
  */
 export type AppConfig = BaseConfig &
@@ -87,6 +92,8 @@ export type AppConfig = BaseConfig &
     readonly GIT_WEBHOOK_RECEIVERS: readonly z.output<typeof gitReceiverSchema>[];
     readonly GIT_LINK_EVENTS_ENABLED: boolean;
     readonly GIT_LINK_PURGE_ENABLED: boolean;
+    readonly INTEGRATION_ORGANIZATION_DELETION_ENABLED: boolean;
+    readonly ORGANIZATION_SERVICE_URL?: string | undefined;
   };
 
 /**
@@ -119,8 +126,28 @@ export const appConfigSchema: z.ZodType<AppConfig> = z
       .enum(['true', 'false'])
       .default('false')
       .transform((value) => value === 'true'),
+    INTEGRATION_ORGANIZATION_DELETION_ENABLED: z
+      .enum(['true', 'false'])
+      .default('false')
+      .transform((value) => value === 'true'),
+    ORGANIZATION_SERVICE_URL: z
+      .literal('')
+      .transform(() => undefined)
+      .or(z.url({ protocol: /^https?$/u }))
+      .optional(),
   })
   .superRefine((config, ctx) => {
+    if (config.INTEGRATION_ORGANIZATION_DELETION_ENABLED) {
+      for (const name of ['INTERNAL_TOKEN_PRIVATE_JWK', 'ORGANIZATION_SERVICE_URL'] as const) {
+        if (config[name] === undefined) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [name],
+            message: 'Required for the recovery of missed organization deletions.',
+          });
+        }
+      }
+    }
     if (config.GIT_WEBHOOK_RECEIVERS.length === 0) return;
     for (const name of ['INTERNAL_TOKEN_PRIVATE_JWK', 'TASK_SERVICE_URL'] as const) {
       if (config[name] === undefined) {

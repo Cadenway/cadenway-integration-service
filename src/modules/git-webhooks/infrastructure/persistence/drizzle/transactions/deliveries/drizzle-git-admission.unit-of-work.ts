@@ -8,6 +8,7 @@ import type { GitDeliveryUnitOfWork } from '../../../../../application/ports/out
 import type { GitHeadChecksJobsProducer } from '../../../../jobs/pg-boss/checks/git-head-checks.adapter.js';
 import type { GitDispatchJobsProducer } from '../../../../jobs/pg-boss/dispatch/git-dispatch.adapter.js';
 import { DrizzleGitCheckObservationRepository } from '../../repositories/checks/drizzle-git-check-observation.repository.js';
+import { DrizzleOrganizationDeletionRepository } from '../../repositories/deletions/drizzle-organization-deletion.repository.js';
 import type { DrizzleGitLinkRepository } from '../../repositories/links/drizzle-git-link.repository.js';
 import { gitWebhookReceivers } from '../../schemas/deliveries/git-webhook-receivers.schema.js';
 import { DrizzleGitDeliveryTransaction } from './drizzle-git-delivery.unit-of-work.js';
@@ -37,11 +38,17 @@ export class DrizzleGitAdmissionUnitOfWork implements GitDeliveryUnitOfWork {
     return Promise.resolve(receiver ?? null);
   }
 
-  /** Locks the registration and checks its current key revision before the tenant write. */
+  /**
+   * Locks the registration and checks its current key revision before the tenant write, then
+   * reports a stopped organization without running the work.
+   */
   public run<T>(
     receiver: GitWebhookReceiver,
     work: (transaction: GitDeliveryTransaction) => Promise<T>,
-  ): Promise<{ readonly active: false } | { readonly active: true; readonly result: T }> {
+  ): Promise<
+    | { readonly active: false; readonly stopped?: true }
+    | { readonly active: true; readonly result: T }
+  > {
     return runWithOrganizationContext(
       {
         organizationId: receiver.organizationId,
@@ -66,6 +73,15 @@ export class DrizzleGitAdmissionUnitOfWork implements GitDeliveryUnitOfWork {
             .limit(1)
             .for('update');
           if (locked.length === 0) return { active: false } as const;
+          // Read after the receiver lock, which an applied scheduling also takes.
+          if (
+            await new DrizzleOrganizationDeletionRepository().webhooksStopped(
+              scope,
+              receiver.organizationId,
+            )
+          ) {
+            return { active: false, stopped: true } as const;
+          }
           const transaction = new DrizzleGitDeliveryTransaction(
             scope,
             receiver.organizationId,

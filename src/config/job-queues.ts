@@ -61,6 +61,31 @@ export const GIT_LINK_MAINTENANCE_QUEUE = {
   retentionSeconds: 60 * 60,
 } as const satisfies JobQueueDeclaration;
 
+/**
+ * Erases the Git data of an organization deleted for good, queued with its tombstone once per
+ * organization. Each batch commits on its own, so a retry resumes from what is left.
+ */
+export const ORGANIZATION_ERASURE_QUEUE = {
+  name: 'integration.erase-organization',
+  retryLimit: 8,
+  retryDelaySeconds: 30,
+  retryDelayMaxSeconds: 900,
+  expireInSeconds: 600,
+  retentionSeconds: 14 * 24 * 60 * 60,
+} as const satisfies JobQueueDeclaration;
+
+/**
+ * System job, every ten minutes while the organization deletion is enabled: pages the tombstone
+ * export of organization-service from the stored cursor and records the deletions it lists.
+ */
+export const DELETED_ORGANIZATIONS_RECOVERY_QUEUE = {
+  name: 'integration.recover-deleted-organizations',
+  retryLimit: 2,
+  retryDelaySeconds: 60,
+  expireInSeconds: 300,
+  retentionSeconds: 60 * 60,
+} as const satisfies JobQueueDeclaration;
+
 /** Pages through the links whose current head is an observed check head, to refresh them. */
 export const GIT_HEAD_CHECKS_QUEUE = {
   name: 'integration.refresh-git-head-checks',

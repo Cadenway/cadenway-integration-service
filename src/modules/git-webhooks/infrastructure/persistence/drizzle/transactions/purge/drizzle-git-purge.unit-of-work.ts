@@ -4,6 +4,7 @@ import type { JobProducer } from '@cadenway/nest-jobs/runtime';
 
 import { GIT_PURGE_QUEUE } from '../../../../../../../config/job-queues.js';
 import type { GitPurgeUnitOfWork } from '../../../../../application/ports/outbound/transactions/purge/git-purge-unit-of-work.port.js';
+import { DrizzleOrganizationDeletionRepository } from '../../repositories/deletions/drizzle-organization-deletion.repository.js';
 import type { DrizzleGitLinkRepository } from '../../repositories/links/drizzle-git-link.repository.js';
 
 /** Commits purge progress and its next pg-boss occurrence on the same connection. */
@@ -14,6 +15,7 @@ export class DrizzleGitPurgeUnitOfWork implements GitPurgeUnitOfWork {
     private readonly runner: TenantTransactionRunner<DatabaseSchema>,
     private readonly links: DrizzleGitLinkRepository,
     private readonly producer: JobProducer,
+    private readonly deletions = new DrizzleOrganizationDeletionRepository(),
   ) {}
   // #endregion
 
@@ -33,6 +35,7 @@ export class DrizzleGitPurgeUnitOfWork implements GitPurgeUnitOfWork {
           throw new Error('Git purge tenant does not match the transaction.');
         }
         await work({
+          organizationDeleted: () => this.deletions.fenceDeleted(scope, organizationId),
           purge: (taskKey) => this.links.purge(scope, organizationId, taskKey),
           enqueue: async (batch) => {
             await this.producer.enqueue(scope, GIT_PURGE_QUEUE.name, batch, {

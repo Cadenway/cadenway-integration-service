@@ -13,6 +13,7 @@ import { z } from 'zod';
 
 import type { AppConfig } from '../../config/app-config.js';
 import {
+  DELETED_ORGANIZATIONS_RECOVERY_QUEUE,
   GIT_DISPATCH_QUEUE,
   GIT_HEAD_CHECKS_QUEUE,
   GIT_LINK_DISPATCH_QUEUE,
@@ -20,6 +21,7 @@ import {
   GIT_LINK_MAINTENANCE_QUEUE,
   GIT_MERGE_INTENT_QUEUE,
   GIT_PURGE_QUEUE,
+  ORGANIZATION_ERASURE_QUEUE,
 } from '../../config/job-queues.js';
 import type { GitTaskAction } from './application/ports/outbound/actions/dispatch/git-task-action.port.js';
 import { decideGitCheckPrerequisites } from './application/models/dispatch/git-check-prerequisites.model.js';
@@ -63,10 +65,53 @@ import { GitLinkMaintenanceJobHandler } from './presentation/jobs/handlers/maint
 import { GitMergeIntentJobHandler } from './presentation/jobs/handlers/merges/git-merge-intent.handler.js';
 import { GitPurgeJobHandler } from './presentation/jobs/handlers/purge/git-purge.handler.js';
 import { TaskPurgedHandler } from './presentation/messaging/handlers/purge/task-purged.handler.js';
+import { ApplyOrganizationDeletionEvent } from './application/use-cases/commands/deletions/apply-organization-deletion-event/apply-organization-deletion-event.use-case.js';
+import { EraseOrganizationGitData } from './application/use-cases/commands/deletions/erase-organization-git-data/erase-organization-git-data.use-case.js';
+import { RecoverDeletedOrganizations } from './application/use-cases/commands/deletions/recover-deleted-organizations/recover-deleted-organizations.use-case.js';
+import type { DeletedOrganizationsSource } from './application/ports/outbound/organizations/deletions/deleted-organizations-source.port.js';
+import { RetiredReceiversLogAdapter } from './infrastructure/adapters/operator-reports/retired-receivers-log.adapter.js';
+import { OrganizationDeletedOrganizations } from './infrastructure/adapters/organization-service/organization-deleted-organizations.adapter.js';
+import { OrganizationErasureJobsProducer } from './infrastructure/jobs/pg-boss/deletions/organization-erasure-jobs.adapter.js';
+import { DrizzleOrganizationDeletionRepository } from './infrastructure/persistence/drizzle/repositories/deletions/drizzle-organization-deletion.repository.js';
+import { SqlOrganizationGitDataEraser } from './infrastructure/persistence/drizzle/repositories/deletions/sql-organization-git-data-eraser.repository.js';
+import { DrizzleOrganizationDeletionUnitOfWork } from './infrastructure/persistence/drizzle/transactions/deletions/drizzle-organization-deletion.unit-of-work.js';
+import { EraseOrganizationGitDataJobHandler } from './presentation/jobs/handlers/deletions/erase-organization-git-data.handler.js';
+import { RecoverDeletedOrganizationsJobHandler } from './presentation/jobs/handlers/deletions/recover-deleted-organizations.handler.js';
+import { OrganizationDeletionEventsHandler } from './presentation/messaging/handlers/deletions/organization-deletion-events.handler.js';
 
 const linkDispatchWorker = Symbol('GitLinkDispatchWorker');
 const versionedLinkDispatchWorker = Symbol('GitLinkDispatchV2Worker');
 const taskAction = Symbol('GitTaskAction');
+const organizationDeletions = Symbol('OrganizationDeletionUnitOfWork');
+const deletedOrganizations = Symbol('DeletedOrganizationsSource');
+
+/** Every queue whose jobs carry data of an organization, the erasure's own aside. */
+const erasedQueues: readonly string[] = [
+  GIT_DISPATCH_QUEUE.name,
+  GIT_LINK_DISPATCH_QUEUE.name,
+  GIT_LINK_DISPATCH_V2_QUEUE.name,
+  GIT_PURGE_QUEUE.name,
+  GIT_MERGE_INTENT_QUEUE.name,
+  GIT_HEAD_CHECKS_QUEUE.name,
+];
+
+/** Reads the tombstone export of organization-service, signed as Integration. */
+async function createDeletedOrganizations(config: AppConfig): Promise<DeletedOrganizationsSource> {
+  const privateJwk = config.INTERNAL_TOKEN_PRIVATE_JWK;
+  const baseUrl = config.ORGANIZATION_SERVICE_URL;
+  if (privateJwk === undefined || baseUrl === undefined) {
+    return {
+      page: () => Promise.reject(new Error('The deleted organizations export is not configured.')),
+    };
+  }
+  const signer = await InternalTokenSigner.create({
+    issuer: config.INTERNAL_TOKEN_ISSUER,
+    privateJwk,
+  });
+  return new OrganizationDeletedOrganizations(
+    new InternalHttpClient({ service: 'organization-service', baseUrl, signer }),
+  );
+}
 
 async function createTaskAction(config: AppConfig): Promise<GitTaskAction> {
   const privateJwk = config.INTERNAL_TOKEN_PRIVATE_JWK;
@@ -102,6 +147,93 @@ function linksMaintained(config: AppConfig): boolean {
     GitDispatchJobsProducer,
     GitHeadChecksJobsProducer,
     GitMergeIntentJobsProducer,
+    OrganizationErasureJobsProducer,
+    {
+      provide: organizationDeletions,
+      inject: [TenantTransactionRunner, SystemTransactionRunner, OrganizationErasureJobsProducer],
+      useFactory: (
+        tenants: TenantTransactionRunner<DatabaseSchema>,
+        system: SystemTransactionRunner<DatabaseSchema>,
+        erasures: OrganizationErasureJobsProducer,
+      ) =>
+        new DrizzleOrganizationDeletionUnitOfWork(
+          tenants,
+          system,
+          new DrizzleOrganizationDeletionRepository(),
+          erasures,
+        ),
+    },
+    {
+      provide: deletedOrganizations,
+      inject: [CONFIG],
+      useFactory: (config: AppConfig) => createDeletedOrganizations(config),
+    },
+    {
+      provide: ApplyOrganizationDeletionEvent,
+      inject: [organizationDeletions],
+      useFactory: (work: DrizzleOrganizationDeletionUnitOfWork) =>
+        new ApplyOrganizationDeletionEvent(work),
+    },
+    {
+      provide: EraseOrganizationGitData,
+      inject: [organizationDeletions, TenantTransactionRunner, CONFIG],
+      useFactory: (
+        work: DrizzleOrganizationDeletionUnitOfWork,
+        runner: TenantTransactionRunner<DatabaseSchema>,
+        config: AppConfig,
+      ) =>
+        new EraseOrganizationGitData(
+          work,
+          new SqlOrganizationGitDataEraser(runner, erasedQueues),
+          new RetiredReceiversLogAdapter(config.GIT_WEBHOOK_RECEIVERS),
+          () => new Date(),
+        ),
+    },
+    {
+      provide: RecoverDeletedOrganizations,
+      inject: [organizationDeletions, deletedOrganizations],
+      useFactory: (
+        work: DrizzleOrganizationDeletionUnitOfWork,
+        source: DeletedOrganizationsSource,
+      ) => new RecoverDeletedOrganizations(work, source),
+    },
+    {
+      provide: OrganizationDeletionEventsHandler,
+      inject: [CONFIG, EventConsumers, ApplyOrganizationDeletionEvent],
+      useFactory: (
+        config: AppConfig,
+        consumers: EventConsumers,
+        apply: ApplyOrganizationDeletionEvent,
+      ) =>
+        config.INTEGRATION_ORGANIZATION_DELETION_ENABLED
+          ? new OrganizationDeletionEventsHandler(consumers, apply)
+          : null,
+    },
+    // Like the merge intent worker, these run whatever the flag: an erasure job exists only with
+    // its tombstone, and a recovery job queued before the flag went off must drain.
+    {
+      provide: EraseOrganizationGitDataJobHandler,
+      inject: [JobWorkerRegistry, EraseOrganizationGitData],
+      useFactory: (workers: JobWorkerRegistry, erase: EraseOrganizationGitData) =>
+        new EraseOrganizationGitDataJobHandler(workers, erase, ORGANIZATION_ERASURE_QUEUE.name),
+    },
+    {
+      provide: RecoverDeletedOrganizationsJobHandler,
+      inject: [CONFIG, JobWorkerRegistry, JobScheduler, RecoverDeletedOrganizations],
+      useFactory: (
+        config: AppConfig,
+        workers: JobWorkerRegistry,
+        scheduler: JobScheduler,
+        recover: RecoverDeletedOrganizations,
+      ) =>
+        new RecoverDeletedOrganizationsJobHandler(
+          workers,
+          scheduler,
+          recover,
+          DELETED_ORGANIZATIONS_RECOVERY_QUEUE.name,
+          config.INTEGRATION_ORGANIZATION_DELETION_ENABLED,
+        ),
+    },
     {
       provide: taskAction,
       inject: [CONFIG],

@@ -106,6 +106,8 @@ const gitTables = [
   'git_webhook_delivery_ids',
   'git_webhook_receivers',
 ] as const;
+/** The tables of the organization deletion state: its tenant tombstones and the recovery cursor. */
+const deletionTables = ['organization_deletion_recovery', 'organization_deletions'] as const;
 
 /**
  * Runs `docker compose` on the throwaway project.
@@ -511,12 +513,12 @@ describe('integration-service wiring', () => {
     );
 
     expect(tables.rows).toEqual(
-      [...platformTables, ...gitTables].sort().map((tablename) => ({
+      [...platformTables, ...gitTables, ...deletionTables].sort().map((tablename) => ({
         tablename,
         tableowner: 'integration_migrator',
       })),
     );
-    expect(journal.rows).toEqual([{ applied: 9 }]);
+    expect(journal.rows).toEqual([{ applied: 10 }]);
   });
 
   it('applies nothing when the migrator runs again', async () => {
@@ -525,7 +527,7 @@ describe('integration-service wiring', () => {
     const journal = await migrator.query<{ applied: number }>(
       'select count(*)::int as applied from drizzle.__drizzle_migrations',
     );
-    expect(journal.rows).toEqual([{ applied: 9 }]);
+    expect(journal.rows).toEqual([{ applied: 10 }]);
   });
 
   it('drains link receipts of the previous release from the previous link queue', async () => {
@@ -1326,6 +1328,12 @@ describe('integration-service wiring', () => {
       { relname: 'event_versions', relrowsecurity: true, relforcerowsecurity: true },
       ...gitTables.map((relname) => ({ relname, relrowsecurity: true, relforcerowsecurity: true })),
       { relname: 'idempotency_keys', relrowsecurity: true, relforcerowsecurity: true },
+      {
+        relname: 'organization_deletion_recovery',
+        relrowsecurity: false,
+        relforcerowsecurity: false,
+      },
+      { relname: 'organization_deletions', relrowsecurity: true, relforcerowsecurity: true },
       { relname: 'outbox_events', relrowsecurity: true, relforcerowsecurity: true },
       { relname: 'processed_events', relrowsecurity: false, relforcerowsecurity: false },
     ]);
@@ -1333,6 +1341,10 @@ describe('integration-service wiring', () => {
       { tablename: 'event_versions', policyname: 'event_versions_organization_isolation' },
       ...gitTables.map((tablename) => ({ tablename, policyname: `${tablename}_tenant_isolation` })),
       { tablename: 'idempotency_keys', policyname: 'idempotency_keys_organization_isolation' },
+      {
+        tablename: 'organization_deletions',
+        policyname: 'organization_deletions_tenant_isolation',
+      },
       { tablename: 'outbox_events', policyname: 'outbox_events_organization_isolation' },
     ]);
   });
@@ -1631,7 +1643,7 @@ describe('integration-service wiring', () => {
     const journal = await migrator.query<{ applied: number }>(
       'select count(*)::int as applied from drizzle.__drizzle_migrations',
     );
-    expect(journal.rows).toEqual([{ applied: 9 }]);
+    expect(journal.rows).toEqual([{ applied: 10 }]);
   });
 
   it('publishes successive outbox events and remains ready', async () => {

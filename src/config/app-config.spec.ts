@@ -36,6 +36,7 @@ describe('appConfigSchema', () => {
       GIT_WEBHOOK_RECEIVERS: [],
       GIT_LINK_EVENTS_ENABLED: false,
       GIT_LINK_PURGE_ENABLED: false,
+      INTEGRATION_ORGANIZATION_DELETION_ENABLED: false,
       INTERNAL_TOKEN_TRUSTED_ISSUERS: {
         'api-gateway': [
           {
@@ -76,6 +77,32 @@ describe('appConfigSchema', () => {
       'INTERNAL_TOKEN_PRIVATE_JWK',
       'TASK_SERVICE_URL',
     ]);
+  });
+
+  it('requires the organization-service origin and a signing key for the organization deletion', () => {
+    const result = appConfigSchema.safeParse({
+      ...complete,
+      INTEGRATION_ORGANIZATION_DELETION_ENABLED: 'true',
+      ORGANIZATION_SERVICE_URL: '',
+    });
+    expect(result.success).toBe(false);
+    if (result.success) throw new Error('Expected config validation to fail.');
+    expect(result.error.issues.map((issue) => issue.path[0])).toEqual([
+      'INTERNAL_TOKEN_PRIVATE_JWK',
+      'ORGANIZATION_SERVICE_URL',
+    ]);
+
+    const privateKey = generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' });
+    const enabled = loadConfig(appConfigSchema, {
+      ...complete,
+      INTEGRATION_ORGANIZATION_DELETION_ENABLED: 'true',
+      ORGANIZATION_SERVICE_URL: 'http://organization-service:3012',
+      INTERNAL_TOKEN_PRIVATE_JWK: JSON.stringify({ ...privateKey, kid: 'integration-fixture' }),
+    });
+    expect(enabled).toMatchObject({
+      INTEGRATION_ORGANIZATION_DELETION_ENABLED: true,
+      ORGANIZATION_SERVICE_URL: 'http://organization-service:3012',
+    });
   });
 
   it('requires distinct signing credentials for separately configured receivers', () => {

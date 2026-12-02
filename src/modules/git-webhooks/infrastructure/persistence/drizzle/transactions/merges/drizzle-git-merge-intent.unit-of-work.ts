@@ -12,6 +12,7 @@ import {
   gitMergeIntentWindowMs,
 } from '../../../../../domain/policies/merges/decide-git-merge-intent-retry.policy.js';
 import type { GitMergeIntentJobsProducer } from '../../../../jobs/pg-boss/merges/git-merge-intent.adapter.js';
+import { DrizzleOrganizationDeletionRepository } from '../../repositories/deletions/drizzle-organization-deletion.repository.js';
 import { gitRepositoryMappings } from '../../schemas/deliveries/git-repository-mappings.schema.js';
 import { gitWebhookReceivers } from '../../schemas/deliveries/git-webhook-receivers.schema.js';
 import { gitLinks } from '../../schemas/links/git-links.schema.js';
@@ -117,11 +118,23 @@ export class DrizzleGitMergeIntentUnitOfWork implements GitMergeIntentUnitOfWork
     return rows[0] ?? null;
   }
 
-  /** Checks that the link's receiver and the recorded mapping are still enabled. */
+  /**
+   * Checks that the link's receiver and the recorded mapping are still enabled, and that no
+   * pending deletion of the organization stops its Git work: the attempt is then retried like a
+   * failed one, so a cancellation inside the window lets the intent complete.
+   */
   private async authorityEnabled(
     scope: TransactionScope<DatabaseSchema>,
     intent: Intent,
   ): Promise<boolean> {
+    if (
+      await new DrizzleOrganizationDeletionRepository().webhooksStopped(
+        scope,
+        intent.organizationId,
+      )
+    ) {
+      return false;
+    }
     const { binding, integrationId, spaceId, mappingAuthorUserId } = intent.mapping;
     const conditions = [
       eq(gitLinks.organizationId, intent.organizationId),

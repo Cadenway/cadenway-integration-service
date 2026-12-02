@@ -81,6 +81,8 @@ export class AdmitGitWebhook {
         work,
       });
     });
+    // A pending deletion of the organization acknowledges its deliveries without processing them.
+    if (!result.active && result.stopped === true) return { status: 'accepted' };
     if (!result.active || result.result === 'authentication-failed') {
       return { status: 'authentication-failed' };
     }

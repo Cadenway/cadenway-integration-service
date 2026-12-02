@@ -15,6 +15,8 @@ export class ManageGitWebhookBinding {
   public async execute(input: ManageGitWebhookBindingInput): Promise<boolean> {
     try {
       await this.work.run(input.organizationId, async (store) => {
+        // The tombstone of a deleted organization keeps its erased receivers from coming back.
+        if (await store.isOrganizationDeleted()) throw new BindingConflict();
         if (input.action === 'register' && input.revision === 1) {
           await store.insertReceiver(input);
         }

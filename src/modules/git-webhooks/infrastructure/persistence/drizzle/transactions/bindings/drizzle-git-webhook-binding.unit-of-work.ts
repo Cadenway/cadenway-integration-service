@@ -7,6 +7,7 @@ import pg from 'pg';
 import type { GitWebhookBindingStore } from '../../../../../application/ports/outbound/persistence/bindings/git-webhook-binding-store.port.js';
 import type { GitWebhookBindingUnitOfWork } from '../../../../../application/ports/outbound/transactions/bindings/git-webhook-binding-unit-of-work.port.js';
 import type { ManageGitWebhookBindingInput } from '../../../../../application/use-cases/commands/bindings/manage-git-webhook-binding/manage-git-webhook-binding.input.js';
+import { DrizzleOrganizationDeletionRepository } from '../../repositories/deletions/drizzle-organization-deletion.repository.js';
 import { gitRepositoryMappings } from '../../schemas/deliveries/git-repository-mappings.schema.js';
 import { gitWebhookReceivers } from '../../schemas/deliveries/git-webhook-receivers.schema.js';
 
@@ -66,6 +67,12 @@ function receiverWhere(input: ManageGitWebhookBindingInput) {
 
 function createBindingStore(scope: TransactionScope<DatabaseSchema>): GitWebhookBindingStore {
   return {
+    isOrganizationDeleted() {
+      if (scope.kind !== 'tenant' || scope.organizationId === null) {
+        throw new Error('A binding command requires a tenant transaction.');
+      }
+      return new DrizzleOrganizationDeletionRepository().fenceDeleted(scope, scope.organizationId);
+    },
     async insertReceiver({ organizationId, bindingId, provider, revision }) {
       await scope.db
         .insert(gitWebhookReceivers)

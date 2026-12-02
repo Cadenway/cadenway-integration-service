@@ -537,6 +537,14 @@ describe('AdmitGitWebhook', () => {
     expect(transaction.admit).not.toHaveBeenCalled();
   });
 
+  it('acknowledges a delivery without processing it while the organization deletion is pending', async () => {
+    const { command, work, transaction } = setup();
+    vi.spyOn(work, 'run').mockResolvedValue({ active: false, stopped: true });
+    await expect(command.execute(input)).resolves.toEqual({ status: 'accepted' });
+    expect(transaction.checkDelivery).not.toHaveBeenCalled();
+    expect(transaction.admit).not.toHaveBeenCalled();
+  });
+
   it('does not use an unmatched repository to select an organization', async () => {
     const { command, transaction } = setup();
     vi.mocked(transaction.findMapping).mockResolvedValue(null);

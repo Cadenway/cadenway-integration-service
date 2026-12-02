@@ -36,6 +36,10 @@ services:
       GIT_WEBHOOK_RECEIVERS: ${GIT_WEBHOOK_RECEIVERS:-[]}
       GIT_LINK_EVENTS_ENABLED: ${GIT_LINK_EVENTS_ENABLED:-false}
       GIT_LINK_PURGE_ENABLED: ${GIT_LINK_PURGE_ENABLED:-false}
+      # Off until the NATS grants of the three deletion consumers reach the broker
+      # (docs/development.md, "Organization deletion").
+      INTEGRATION_ORGANIZATION_DELETION_ENABLED: ${INTEGRATION_ORGANIZATION_DELETION_ENABLED:-false}
+      ORGANIZATION_SERVICE_URL: ${ORGANIZATION_SERVICE_URL:-}
     networks:
       - internal
     healthcheck:

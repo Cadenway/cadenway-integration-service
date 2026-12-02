@@ -11,6 +11,9 @@ const taskKey = 'CAD-482';
 function setup(hasMore: boolean) {
   const controller = new AbortController();
   const transaction = {
+    organizationDeleted: vi
+      .fn<GitPurgeTransaction['organizationDeleted']>()
+      .mockResolvedValue(false),
     purge: vi.fn<GitPurgeTransaction['purge']>().mockResolvedValue({ hasMore }),
     enqueue: vi.fn<GitPurgeTransaction['enqueue']>().mockResolvedValue(undefined),
   };
@@ -27,6 +30,15 @@ describe('PurgeTaskGitLinks', () => {
 
     expect(run).toHaveBeenCalledExactlyOnceWith(organizationId, expect.any(Function));
     expect(purge).toHaveBeenCalledExactlyOnceWith(taskKey);
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it('drops a purge of an organization deleted for good without recording its marker', async () => {
+    const { command, input, organizationDeleted, purge, enqueue } = setup(true);
+    organizationDeleted.mockResolvedValue(true);
+
+    await command.execute(input);
+    expect(purge).not.toHaveBeenCalled();
     expect(enqueue).not.toHaveBeenCalled();
   });
 

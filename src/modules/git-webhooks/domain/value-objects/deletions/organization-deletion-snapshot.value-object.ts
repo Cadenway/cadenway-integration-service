@@ -1,0 +1,19 @@
+/** The deletion state Integration keeps for one organization, as stored. */
+export interface OrganizationDeletionSnapshot {
+  // #region Properties
+  /** The organization the state belongs to. */
+  readonly organizationId: string;
+
+  /** Highest `deletionSequence` applied to the state, 0 before any deletion event. */
+  readonly appliedSequence: number;
+
+  /** Whether the inbound webhook deliveries of the organization are ignored. */
+  readonly webhooksStopped: boolean;
+
+  /** When the organization was deleted for good: its tombstone, kept for good. */
+  readonly deletedAt: Date | null;
+
+  /** When the erasure of its Git data completed. */
+  readonly erasedAt: Date | null;
+  // #endregion
+}

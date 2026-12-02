@@ -5,6 +5,9 @@ type Registration = Extract<ManageGitWebhookBindingInput, { readonly action: 're
 /** Locked receiver registration and its mappings in one tenant transaction. */
 export interface GitWebhookBindingStore {
   // #region Methods
+  /** Whether the organization is deleted for good, so no registration of it may come back. */
+  isOrganizationDeleted(): Promise<boolean>;
+
   /** Inserts a new receiver at its initial revision if its binding ID is unclaimed. */
   insertReceiver(input: Registration): Promise<void>;
 
