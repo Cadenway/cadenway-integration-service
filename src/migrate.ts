@@ -12,6 +12,7 @@ import { migrationConfigSchema } from './config/app-config.js';
 import { finishIntegrationMigrations } from './app.module.js';
 import type { MigrationConfig } from './config/app-config.js';
 import {
+  DELETED_ORGANIZATIONS_RECOVERY_QUEUE,
   GIT_DISPATCH_QUEUE,
   GIT_HEAD_CHECKS_QUEUE,
   GIT_LINK_DISPATCH_QUEUE,
@@ -19,6 +20,7 @@ import {
   GIT_LINK_MAINTENANCE_QUEUE,
   GIT_MERGE_INTENT_QUEUE,
   GIT_PURGE_QUEUE,
+  ORGANIZATION_ERASURE_QUEUE,
 } from './config/job-queues.js';
 
 // Entry point of the one-off migration container (`node dist/migrate.js`), which the GitOps agent of
@@ -75,6 +77,8 @@ if (!existsSync(`${migrationsFolder}/meta/_journal.json`)) {
       GIT_MERGE_INTENT_QUEUE,
       GIT_HEAD_CHECKS_QUEUE,
       GIT_LINK_MAINTENANCE_QUEUE,
+      ORGANIZATION_ERASURE_QUEUE,
+      DELETED_ORGANIZATIONS_RECOVERY_QUEUE,
     ],
   });
 }

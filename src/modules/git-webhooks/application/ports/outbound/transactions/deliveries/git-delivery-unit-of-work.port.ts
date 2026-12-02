@@ -10,10 +10,17 @@ export interface GitDeliveryUnitOfWork {
     provider: 'github' | 'gitlab',
   ) => Promise<GitWebhookReceiver | null>;
 
-  /** Locks and rechecks active receiver revision before using its tenant transaction. */
+  /**
+   * Locks and rechecks active receiver revision before using its tenant transaction. `stopped`
+   * marks an active receiver whose organization's inbound webhooks are stopped by a pending
+   * deletion: the work does not run and nothing is recorded.
+   */
   readonly run: <T>(
     receiver: GitWebhookReceiver,
     work: (transaction: GitDeliveryTransaction) => Promise<T>,
-  ) => Promise<{ readonly active: false } | { readonly active: true; readonly result: T }>;
+  ) => Promise<
+    | { readonly active: false; readonly stopped?: true }
+    | { readonly active: true; readonly result: T }
+  >;
   // #endregion
 }

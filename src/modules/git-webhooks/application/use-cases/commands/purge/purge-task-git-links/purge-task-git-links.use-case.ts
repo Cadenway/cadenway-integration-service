@@ -15,6 +15,9 @@ export class PurgeTaskGitLinks {
     signal.throwIfAborted();
     await this.work.run(organizationId, async (transaction) => {
       signal.throwIfAborted();
+      // The tombstone drops a late purge: the erasure removes the links, and a marker would
+      // recreate data of the organization.
+      if (await transaction.organizationDeleted()) return;
       const { hasMore } = await transaction.purge(taskKey);
       signal.throwIfAborted();
       if (!hasMore) return;

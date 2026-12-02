@@ -12,6 +12,7 @@ import type { GitDispatchUnitOfWork } from '../../../../../application/ports/out
 import type { decideGitCheckPrerequisites } from '../../../../../application/models/dispatch/git-check-prerequisites.model.js';
 import type { GitDispatchJobsProducer } from '../../../../jobs/pg-boss/dispatch/git-dispatch.adapter.js';
 import { DrizzleGitRequestPredecessorsRepository } from '../../repositories/deliveries/drizzle-git-request-predecessors.repository.js';
+import { DrizzleOrganizationDeletionRepository } from '../../repositories/deletions/drizzle-organization-deletion.repository.js';
 import { gitRepositoryMappings } from '../../schemas/deliveries/git-repository-mappings.schema.js';
 import { gitWebhookDeliveries } from '../../schemas/deliveries/git-webhook-deliveries.schema.js';
 import { gitWebhookReceivers } from '../../schemas/deliveries/git-webhook-receivers.schema.js';
@@ -225,6 +226,10 @@ export class DrizzleGitDispatchUnitOfWork implements GitDispatchUnitOfWork {
       .limit(1)
       .for('update');
     if (receiver.length === 0) return null;
+    // A pending deletion of the organization closes admitted work without a Task command.
+    if (await new DrizzleOrganizationDeletionRepository().webhooksStopped(scope, organizationId)) {
+      return null;
+    }
     const identity = delivery.work.mapping.binding;
     if (identity.provider !== delivery.provider) return null;
     const conditions = [

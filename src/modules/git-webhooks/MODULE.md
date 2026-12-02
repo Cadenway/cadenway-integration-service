@@ -31,6 +31,13 @@ binding. See the [operator commands](../../../docs/development.md#git-binding-op
 - `git_merge_intents` stores the single merge intent of a link, `pending` or `handled`, with the
   creating delivery, its Task command key, attempts and the Task disposition or refusal reason.
 - `git_purged_tasks` stores the terminal task key fence used by replay and cleanup.
+- `organization_deletions` stores, per organization a deletion event reached, the highest applied
+  `deletionSequence`, whether its inbound webhooks are stopped and, once deleted for good, its
+  tombstone and the end of its erasure. The tombstone is never removed.
+- `organization_deletions` also stores the erasure attempts the recovery queued and when it checks
+  an unfinished erasure again.
+- `organization_deletion_recovery` stores the cursor of the recovery of missed deletions and its
+  daily full scans of the export.
 
 ## API
 
@@ -70,6 +77,23 @@ link creation by `GIT_LINK_EVENTS_ENABLED`. Both stay off until the broker grant
 consumer and Task exposes its signed Git command. Set `GIT_LINK_PURGE_ENABLED` before first link
 activation and keep it enabled when new link admission pauses so existing links keep receiving
 terminal task purges.
+
+`organization.deletion-scheduled.v1`, `organization.deletion-cancelled.v1` and
+`organization.deleted.v1` of organization-service, through the durables
+`integration-service__organization-deletion-scheduled`,
+`integration-service__organization-deletion-cancelled` and
+`integration-service__organization-deleted`, registered only while
+`INTEGRATION_ORGANIZATION_DELETION_ENABLED` is on. A scheduling stops the inbound webhooks of the
+organization and a cancellation accepts them again, each only when its `deletionSequence` is greater
+than the highest applied; `organization.deleted.v1` is final whatever the sequence, records the
+tombstone, retires the receivers and queues `integration.erase-organization`. Every later event of
+the organization is dropped, a late `task.purged.v1` included. Every ten minutes, the system job
+`integration.recover-deleted-organizations` first queues a new erasure attempt for each unfinished
+erasure that is due and has no job waiting, retrying or running (attempts spaced from 10 minutes,
+doubling up to a day, per organization), then pages `GET /internal/v1/deleted-organizations` of
+organization-service as the system actor `integration-service` from its stored cursor and records
+each listed deletion the same way. It reads the export from its first page again once a day, over
+several runs if needed, and at once when organization-service rejects the stored cursor.
 
 Rollout: Keep `GIT_LINK_EVENTS_ENABLED` off during any deployment where this release and an earlier
 one both run, during the GitOps agent's rolling replacement as during a rollback: a worker of an
@@ -145,6 +169,24 @@ then roll back.
   `applied` or `no_op` marks it `handled`; `task.not-found`, `task.trashed`, a reused key or an
   invalid request marks it `handled` with that reason. The intent and maintenance workers run
   whatever the link flags, as the link dispatch worker does.
+- While the deletion of its organization is pending, a delivery signed for an enabled receiver is
+  acknowledged with the private 204 and records nothing; queued dispatch work closes without a Task
+  command, head check pages stop and merge intent attempts are retried like failures, so an intent
+  still inside its window completes after a cancellation. After the final deletion the receivers
+  are disabled, then erased: their deliveries get the uniform authentication refusal, and the
+  operator command refuses to register the organization again. The signing credentials live only
+  in `GIT_WEBHOOK_RECEIVERS`; the erasure logs the binding IDs still configured for the
+  organization so operators remove them.
+- The erasure removes, in batches of at most 500 rows each committed in its own tenant
+  transaction, the waiting and finished jobs of the organization in the Git queues and their
+  dead-letter queues, then its merge intents, dispatch claims, delivery aliases, deliveries, links,
+  check observations, repository mappings, purged task records, receivers, idempotency keys and
+  event versions. It emits no event, stops only once a pass finds nothing left and resumes after a
+  failure from what is left. It records its end only once no job of the organization is waiting,
+  retrying or running in a Git queue, then erases what such jobs left; until then its job fails and
+  is retried. Jobs are removed only in a state other than `active`, rechecked by the `DELETE`
+  itself. Of `outbox_events`, it erases the `sent` and `failed` rows of the organization and keeps
+  the `pending` and `leased` ones the relay still publishes.
 - The worker uses the same Task command ID across transport attempts. It sends no action after the
   one-hour command window. Exhausted attempts go to a dead-letter queue with fixed diagnostics.
 
@@ -182,6 +224,14 @@ then roll back.
   together.
 - A merge intent attempt is claimed and settled in two short transactions that lock the intent row;
   the Task call stays outside them. The next attempt's job commits with the failed settlement.
+- A deletion event joins the broker receipt transaction: the state row, the receiver fence, the
+  tombstone and the erasure job commit with the processed event id. It takes the organization
+  deletion advisory lock exclusively; an applied scheduling also locks the receivers, so an
+  admission, dispatch, check refresh or merge intent attempt already holding one commits first and
+  later ones read the stop, and the final deletion disables them. A merge intent attempt locks its
+  link's receiver (shared) before its intent row, then reads the stop. A task purge takes the same
+  advisory lock shared and drops itself when it finds the tombstone, so no marker commits after a
+  final deletion is recorded.
 - Purge uses the same tenant and task key lock as link creation. The event receipt, marker,
   deletion batch and any continuation commit together. The marker blocks recreation between
   batches.

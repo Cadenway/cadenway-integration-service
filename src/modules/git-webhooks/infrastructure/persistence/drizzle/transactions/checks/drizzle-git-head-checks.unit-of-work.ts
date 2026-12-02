@@ -8,6 +8,7 @@ import type { GitHeadChecksPage } from '../../../../../application/models/checks
 import type { GitHeadChecksUnitOfWork } from '../../../../../application/ports/outbound/transactions/checks/git-head-checks-unit-of-work.port.js';
 import type { GitHeadChecksJobsProducer } from '../../../../jobs/pg-boss/checks/git-head-checks.adapter.js';
 import type { GitDispatchJobsProducer } from '../../../../jobs/pg-boss/dispatch/git-dispatch.adapter.js';
+import { DrizzleOrganizationDeletionRepository } from '../../repositories/deletions/drizzle-organization-deletion.repository.js';
 import type { DrizzleGitLinkRepository } from '../../repositories/links/drizzle-git-link.repository.js';
 import { gitWebhookReceivers } from '../../schemas/deliveries/git-webhook-receivers.schema.js';
 import { DrizzleGitDeliveryTransaction } from '../deliveries/drizzle-git-delivery.unit-of-work.js';
@@ -58,6 +59,8 @@ export class DrizzleGitHeadChecksUnitOfWork implements GitHeadChecksUnitOfWork {
             .for('update');
           const receiver = receivers[0];
           if (receiver === undefined) return stopped;
+          const deletions = new DrizzleOrganizationDeletionRepository();
+          if (await deletions.webhooksStopped(scope, page.organizationId)) return stopped;
           const transaction = new DrizzleGitDeliveryTransaction(
             scope,
             page.organizationId,
