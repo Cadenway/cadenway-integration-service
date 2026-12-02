@@ -129,7 +129,10 @@ and recovery workers run whatever the flag, so queued jobs drain. Turn it on onl
   `CONSUMER.MSG.NEXT` and `ACK` subjects of the durable `integration-service__<handler>`, as for
   `integration-service__purge-task-git-links`. `compose.dev.yaml` already allows them locally;
 - organization-service trusts the public key of the issuer `integration-service` for
-  `GET /internal/v1/deleted-organizations`.
+  `GET /internal/v1/deleted-organizations`, which also admits it to
+  `GET /internal/v1/pending-organization-deletions` and
+  `POST /internal/v1/organization-deletion-states/lookup`. Until organization-service serves those
+  two, each full scan logs that the reconciliation of the stops is incomplete and keeps every stop.
 
 The signing credentials of the receivers of an erased organization stay in `GIT_WEBHOOK_RECEIVERS`,
 which the service cannot change: the erasure removes their registration, so every delivery they sign
@@ -139,8 +142,21 @@ configuration.
 Each run of the recovery first gives a new erasure job to every tombstone whose erasure is
 unfinished and whose jobs the queue gave up on, spacing the attempts of each from 10 minutes up to
 a day, then reads the export from its cursor. Once a day it reads the export again from its first
-page, and a cursor organization-service rejects starts that scan at once. An erasure records its end
-only once no job of the organization is waiting, retrying or running in a Git queue.
+page, and a cursor organization-service rejects starts that scan at once. Each full scan that
+reaches its end requests a reconciliation of the stops of the inbound webhooks with the pending
+deletions export and the deletion state lookup of organization-service, started at once or, while
+one is pending, once it completes; every run works on it, at most 20 export pages and 20 lookups
+at a time, from its stored cursors until it completes, so a failed read is retried ten minutes later
+(see the module's `MODULE.md`). An erasure records its end only once no job of the
+organization is waiting, retrying or running in a Git queue.
+
+Migration `0010_organization_deletion_reconciliation` only adds columns, each nullable or with a
+default and without a check, so the release before it keeps writing and loading every row during
+a rolling replacement. That release ignores the reconciliation and the final-deletion fence,
+though: it can apply a late scheduling or cancellation of an organization whose final deletion a
+lookup already reported, and its own recovery never reconciles a stop. Once
+`INTEGRATION_ORGANIZATION_DELETION_ENABLED` has been turned on (it never has been yet), this
+release is the minimum rollback target.
 
 Never roll back below this release, nor turn the flag off for good, while a deletion is pending or
 an erasure is unfinished: an earlier release ignores both. On the database of the service, as the

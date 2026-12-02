@@ -27,6 +27,7 @@ function setup(batches: readonly OrganizationErasureBatch[]) {
       organizationId: atelierNord,
       deletionSequence: 2,
       occurredAt: new Date('2027-01-01T10:00:00Z'),
+      deleteAt: null,
     });
   return { work, erase, eraseBatch, hasLiveJobs, report, deleteOrganization };
 }

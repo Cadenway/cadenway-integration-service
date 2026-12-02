@@ -10,9 +10,16 @@ function setup(enabled: boolean) {
   const work = vi.fn<JobWorkerRegistry['work']>().mockResolvedValue(undefined);
   const schedule = vi.fn<JobScheduler['schedule']>().mockResolvedValue(undefined);
   const unschedule = vi.fn<JobScheduler['unschedule']>().mockResolvedValue(undefined);
-  const execute = vi
-    .fn<RecoverDeletedOrganizations['execute']>()
-    .mockResolvedValue({ resumed: 0, pages: 1, recorded: 0 });
+  const execute = vi.fn<RecoverDeletedOrganizations['execute']>().mockResolvedValue({
+    resumed: 0,
+    pages: 1,
+    recorded: 0,
+    reconciliation: 'not-run',
+    scheduled: 0,
+    released: [],
+    rescheduled: 0,
+    fenced: 0,
+  });
   const handler = new RecoverDeletedOrganizationsJobHandler(
     { work },
     { schedule, unschedule },

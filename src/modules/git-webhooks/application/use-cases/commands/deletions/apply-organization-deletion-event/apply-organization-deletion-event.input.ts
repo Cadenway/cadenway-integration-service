@@ -12,5 +12,8 @@ export interface ApplyOrganizationDeletionEventInput {
 
   /** When the transition was committed by organization-service. */
   readonly occurredAt: Date;
+
+  /** The `deleteAt` of a scheduling, null for the other two events. */
+  readonly deleteAt: Date | null;
   // #endregion
 }

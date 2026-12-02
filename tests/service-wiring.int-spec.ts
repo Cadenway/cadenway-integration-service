@@ -518,7 +518,7 @@ describe('integration-service wiring', () => {
         tableowner: 'integration_migrator',
       })),
     );
-    expect(journal.rows).toEqual([{ applied: 10 }]);
+    expect(journal.rows).toEqual([{ applied: 11 }]);
   });
 
   it('applies nothing when the migrator runs again', async () => {
@@ -527,7 +527,7 @@ describe('integration-service wiring', () => {
     const journal = await migrator.query<{ applied: number }>(
       'select count(*)::int as applied from drizzle.__drizzle_migrations',
     );
-    expect(journal.rows).toEqual([{ applied: 10 }]);
+    expect(journal.rows).toEqual([{ applied: 11 }]);
   });
 
   it('drains link receipts of the previous release from the previous link queue', async () => {
@@ -1388,6 +1388,14 @@ describe('integration-service wiring', () => {
     expect(response.body).toEqual({ reached: true });
   });
 
+  it('builds the reconciliation stop index of the organization deletions after the migration transaction', async () => {
+    const indexes = await migrator.query<{ relname: string; valid: boolean }>(
+      `select c.relname, i.indisvalid as valid from pg_index i join pg_class c on c.oid = i.indexrelid
+        where c.relname = 'organization_deletions_stop_index'`,
+    );
+    expect(indexes.rows).toEqual([{ relname: 'organization_deletions_stop_index', valid: true }]);
+  });
+
   it('completes the Git link projection migration on links recorded before it', async () => {
     const indexes = await migrator.query<{ relname: string; valid: boolean }>(
       `select c.relname, i.indisvalid as valid from pg_index i join pg_class c on c.oid = i.indexrelid
@@ -1643,7 +1651,7 @@ describe('integration-service wiring', () => {
     const journal = await migrator.query<{ applied: number }>(
       'select count(*)::int as applied from drizzle.__drizzle_migrations',
     );
-    expect(journal.rows).toEqual([{ applied: 10 }]);
+    expect(journal.rows).toEqual([{ applied: 11 }]);
   });
 
   it('publishes successive outbox events and remains ready', async () => {

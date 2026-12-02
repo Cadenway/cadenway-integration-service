@@ -54,6 +54,9 @@ export class DrizzleOrganizationDeletionRepository {
       organizationId,
       appliedSequence,
       webhooksStopped,
+      stopDeleteAt,
+      finalDeletionObserved,
+      finalDeletionSequence,
       deletedAt,
       erasedAt,
       erasureAttempts,
@@ -65,12 +68,28 @@ export class DrizzleOrganizationDeletionRepository {
       .set({
         appliedSequence,
         webhooksStopped,
+        stopDeleteAt,
+        stopSequence: stopDeleteAt === null ? null : appliedSequence,
+        finalDeletionObserved,
+        finalDeletionSequence,
         deletedAt,
         erasedAt,
         erasureAttempts,
         erasureNextAttemptAt: nextErasureAttemptAt,
         updatedAt: sql`now()`,
       })
+      .where(eq(organizationDeletions.organizationId, organizationId));
+  }
+
+  /**
+   * Records on the state row, which `lock` created, the walk of the pending deletions export of the
+   * reconciliation that listed the organization.
+   */
+  public async markListed(scope: Scope, organizationId: string, listing: number): Promise<void> {
+    assertTenant(scope, organizationId);
+    await scope.db
+      .update(organizationDeletions)
+      .set({ reconciliationListing: listing })
       .where(eq(organizationDeletions.organizationId, organizationId));
   }
 
@@ -105,13 +124,17 @@ export class DrizzleOrganizationDeletionRepository {
 
   /**
    * Whether the inbound webhooks of the organization are stopped, from a scheduling not yet
-   * cancelled or a final deletion. Admission, dispatch, check refresh and merge intent attempts
-   * read it after locking their receiver, which an applied scheduling also locks.
+   * cancelled, a final-deletion fence or a final deletion. The fence counts on its own because the
+   * previous version, which ignores it, can still apply a late cancellation. Admission, dispatch,
+   * check refresh and merge intent attempts read it after locking their receiver, which an applied
+   * scheduling also locks.
    */
   public async webhooksStopped(scope: Scope, organizationId: string): Promise<boolean> {
     assertTenant(scope, organizationId);
     const rows = await scope.db
-      .select({ stopped: organizationDeletions.webhooksStopped })
+      .select({
+        stopped: sql<boolean>`${organizationDeletions.webhooksStopped} or ${organizationDeletions.finalDeletionObserved}`,
+      })
       .from(organizationDeletions)
       .where(eq(organizationDeletions.organizationId, organizationId))
       .limit(1);
@@ -148,11 +171,22 @@ function assertTenant(scope: Scope, organizationId: string): void {
   }
 }
 
+/**
+ * Maps a stored row to the aggregate. `stop_delete_at` counts only while the webhooks are stopped
+ * without tombstone by the scheduling that wrote it (`stop_sequence` equal to `applied_sequence`):
+ * the version before these columns leaves them behind when it cancels, schedules again or deletes.
+ */
 function toDomain(row: Row): OrganizationDeletion {
   return OrganizationDeletion.restore({
     organizationId: row.organizationId,
     appliedSequence: row.appliedSequence,
     webhooksStopped: row.webhooksStopped,
+    stopDeleteAt:
+      row.webhooksStopped && row.deletedAt === null && row.stopSequence === row.appliedSequence
+        ? row.stopDeleteAt
+        : null,
+    finalDeletionObserved: row.finalDeletionObserved,
+    finalDeletionSequence: row.finalDeletionSequence,
     deletedAt: row.deletedAt,
     erasedAt: row.erasedAt,
     erasureAttempts: row.erasureAttempts,

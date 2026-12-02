@@ -35,9 +35,18 @@ binding. See the [operator commands](../../../docs/development.md#git-binding-op
   `deletionSequence`, whether its inbound webhooks are stopped and, once deleted for good, its
   tombstone and the end of its erasure. The tombstone is never removed.
 - `organization_deletions` also stores the erasure attempts the recovery queued and when it checks
-  an unfinished erasure again.
-- `organization_deletion_recovery` stores the cursor of the recovery of missed deletions and its
-  daily full scans of the export.
+  an unfinished erasure again, the `deleteAt` of the scheduling that stopped the webhooks with its
+  sequence (`stop_delete_at`, `stop_sequence`), read only while they are stopped without tombstone
+  and `stop_sequence` equals `applied_sequence` (the previous version leaves both behind at its
+  transitions), and the durable final-deletion fence a `deleted` state lookup records
+  (`final_deletion_observed`, with `final_deletion_sequence` when known), all from migration
+  `0010`. The partial index of the stops without tombstone or fence is built concurrently by the
+  migrator after the migrations.
+- `organization_deletion_recovery` stores the cursor of the recovery of missed deletions, its
+  daily full scans of the export and the reconciliation generation started and completed, whether
+  the next one is due, and, for the pending one, its walk of the pending deletions export with its
+  cursor and whether it reached the end, and the last organization step 2 confirmed; each
+  `organization_deletions` row records the walk that last listed it.
 
 ## API
 
@@ -85,8 +94,9 @@ terminal task purges.
 `integration-service__organization-deleted`, registered only while
 `INTEGRATION_ORGANIZATION_DELETION_ENABLED` is on. A scheduling stops the inbound webhooks of the
 organization and a cancellation accepts them again, each only when its `deletionSequence` is greater
-than the highest applied; `organization.deleted.v1` is final whatever the sequence, records the
-tombstone, retires the receivers and queues `integration.erase-organization`. Every later event of
+than the highest applied and only before the final-deletion fence; `organization.deleted.v1` is
+final whatever the sequence or fence, records the tombstone, retires the receivers and queues
+`integration.erase-organization`. Every later event of
 the organization is dropped, a late `task.purged.v1` included. Every ten minutes, the system job
 `integration.recover-deleted-organizations` first queues a new erasure attempt for each unfinished
 erasure that is due and has no job waiting, retrying or running (attempts spaced from 10 minutes,
@@ -95,11 +105,40 @@ organization-service as the system actor `integration-service` from its stored c
 each listed deletion the same way. It reads the export from its first page again once a day, over
 several runs if needed, and at once when organization-service rejects the stored cursor.
 
+When a full scan reaches the end of the export, storing its end requests, in the same statement,
+a reconciliation of the stops ("Reconciliation of the stops" of
+`asyncapi/organization-service.yaml`): a new generation starts at once when none is pending;
+otherwise the next one is marked due and starts when the pending one completes, so a long walk is
+never reset. Every run then works on the pending generation after the tombstones, until it
+completes. It pages `GET /internal/v1/pending-organization-deletions` from the cursor stored for
+the current walk of the export, at most 20 pages a run, to `nextCursor: null`, marks each listed
+organization with that walk and applies each listed scheduling whose sequence is greater than the
+applied one as a missed scheduling, recording its `deleteAt` and sequence; a rejected cursor starts
+a new walk from the first page, whose marks alone count. Only once the walk reached the end of the
+export, it reads `POST /internal/v1/organization-deletion-states/lookup`, 100 organizations a call
+and at most 20 calls a run, from the last organization it confirmed, for every stop the walk did
+not list, without tombstone or fence, a stop without recorded `deleteAt` included; the generation
+completes when it reaches the last stop. Each
+answer is applied in the tenant transaction of its organization under the deletion lock, against
+the sequence held then: `active` with a sequence at least the applied one releases the stop and
+records that sequence as the cancellation; a newer `pending-deletion` is applied as its scheduling;
+`deleted` keeps the stop and records the fence, without tombstone or erasure, which only
+`organization.deleted.v1` or the tombstone export bring. Any other answer keeps the stop and records
+nothing; `unknown` is logged as an anomaly. Both reads go out as the system actor
+`integration-service`; a failed read, a `404` or `503` included, keeps the stops left, is logged,
+and leaves the generation pending for the next run, which goes on from the stored cursors. Each
+page and each batch stores its progress only while the stored progress is still the one the run
+read, so an overlapping run never erases a newer request nor moves a cursor back. Each release is
+logged as a warning with the organization id as soon as it commits.
+
 Rollout: Keep `GIT_LINK_EVENTS_ENABLED` off during any deployment where this release and an earlier
 one both run, during the GitOps agent's rolling replacement as during a rollback: a worker of an
 earlier release can settle a newer head on a link and leave the previous head's checks on it. Turn
 it on only once no earlier replica runs. To roll back, turn it off first, drain the link queues,
-then roll back.
+then roll back. Migration `0010` only adds columns with a default or null and no check, so the
+previous release still writes and loads every row; it ignores the reconciliation and the
+final-deletion fence. Once `INTEGRATION_ORGANIZATION_DELETION_ENABLED` has been turned on, this
+release is the minimum rollback target.
 
 ## Invariants
 
@@ -169,7 +208,9 @@ then roll back.
   `applied` or `no_op` marks it `handled`; `task.not-found`, `task.trashed`, a reused key or an
   invalid request marks it `handled` with that reason. The intent and maintenance workers run
   whatever the link flags, as the link dispatch worker does.
-- While the deletion of its organization is pending, a delivery signed for an enabled receiver is
+- While the deletion of its organization is pending, and from the final-deletion fence on (which
+  counts as a stop even where the previous version, which ignores it, applied a late
+  cancellation), a delivery signed for an enabled receiver is
   acknowledged with the private 204 and records nothing; queued dispatch work closes without a Task
   command, head check pages stop and merge intent attempts are retried like failures, so an intent
   still inside its window completes after a cancellation. After the final deletion the receivers

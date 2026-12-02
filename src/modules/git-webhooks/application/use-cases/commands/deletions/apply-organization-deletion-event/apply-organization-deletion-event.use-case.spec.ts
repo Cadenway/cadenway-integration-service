@@ -9,7 +9,13 @@ function setup() {
   const work = new InMemoryOrganizationDeletions();
   const apply = new ApplyOrganizationDeletionEvent(work);
   const event = (kind: 'scheduled' | 'cancelled' | 'deleted', deletionSequence: number) =>
-    apply.execute({ kind, organizationId: atelierNord, deletionSequence, occurredAt });
+    apply.execute({
+      kind,
+      organizationId: atelierNord,
+      deletionSequence,
+      occurredAt,
+      deleteAt: kind === 'scheduled' ? new Date('2027-01-31T10:00:00Z') : null,
+    });
   const stopped = () => work.states.get(atelierNord)?.snapshot.webhooksStopped;
   return { work, event, stopped };
 }
@@ -48,5 +54,18 @@ describe('ApplyOrganizationDeletionEvent', () => {
     expect(await event('cancelled', 9)).toEqual({ outcome: 'dropped', erasureEnqueued: false });
     expect(stopped()).toBe(true);
     expect(work.fences).toHaveLength(1);
+  });
+
+  it('drops late transitions after the final-deletion fence but applies the final event and its side effects', async () => {
+    const { work, event } = setup();
+    await event('scheduled', 1);
+    const stopped = work.states.get(atelierNord);
+    if (stopped === undefined) throw new Error('The stop was not recorded.');
+    work.states.set(atelierNord, stopped.reconcileStop({ status: 'deleted', sequence: null })[1]);
+    expect(await event('cancelled', 99)).toEqual({ outcome: 'dropped', erasureEnqueued: false });
+    expect(await event('scheduled', 100)).toEqual({ outcome: 'dropped', erasureEnqueued: false });
+    expect(await event('deleted', 3)).toEqual({ outcome: 'applied', erasureEnqueued: true });
+    expect(work.fences.at(-1)).toEqual({ organizationId: atelierNord, retire: true });
+    expect(work.states.get(atelierNord)?.snapshot.deletedAt).toEqual(occurredAt);
   });
 });
