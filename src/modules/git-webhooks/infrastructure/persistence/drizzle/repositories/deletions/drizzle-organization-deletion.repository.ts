@@ -55,6 +55,8 @@ export class DrizzleOrganizationDeletionRepository {
       appliedSequence,
       webhooksStopped,
       stopDeleteAt,
+      finalDeletionObserved,
+      finalDeletionSequence,
       deletedAt,
       erasedAt,
       erasureAttempts,
@@ -68,6 +70,8 @@ export class DrizzleOrganizationDeletionRepository {
         webhooksStopped,
         stopDeleteAt,
         stopSequence: stopDeleteAt === null ? null : appliedSequence,
+        finalDeletionObserved,
+        finalDeletionSequence,
         deletedAt,
         erasedAt,
         erasureAttempts,
@@ -108,13 +112,17 @@ export class DrizzleOrganizationDeletionRepository {
 
   /**
    * Whether the inbound webhooks of the organization are stopped, from a scheduling not yet
-   * cancelled or a final deletion. Admission, dispatch, check refresh and merge intent attempts
-   * read it after locking their receiver, which an applied scheduling also locks.
+   * cancelled, a final-deletion fence or a final deletion. The fence counts on its own because the
+   * previous version, which ignores it, can still apply a late cancellation. Admission, dispatch,
+   * check refresh and merge intent attempts read it after locking their receiver, which an applied
+   * scheduling also locks.
    */
   public async webhooksStopped(scope: Scope, organizationId: string): Promise<boolean> {
     assertTenant(scope, organizationId);
     const rows = await scope.db
-      .select({ stopped: organizationDeletions.webhooksStopped })
+      .select({
+        stopped: sql<boolean>`${organizationDeletions.webhooksStopped} or ${organizationDeletions.finalDeletionObserved}`,
+      })
       .from(organizationDeletions)
       .where(eq(organizationDeletions.organizationId, organizationId))
       .limit(1);
@@ -165,6 +173,8 @@ function toDomain(row: Row): OrganizationDeletion {
       row.webhooksStopped && row.deletedAt === null && row.stopSequence === row.appliedSequence
         ? row.stopDeleteAt
         : null,
+    finalDeletionObserved: row.finalDeletionObserved,
+    finalDeletionSequence: row.finalDeletionSequence,
     deletedAt: row.deletedAt,
     erasedAt: row.erasedAt,
     erasureAttempts: row.erasureAttempts,

@@ -4,7 +4,7 @@ import type {
   SystemTransactionRunner,
   TenantTransactionRunner,
 } from '@cadenway/nest-common/database';
-import { and, eq, isNotNull, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, eq, gt, isNotNull, isNull, lte, or, sql } from 'drizzle-orm';
 
 import type { DeletedOrganizationsRecoveryState } from '../../../../../application/models/deletions/deleted-organizations-recovery-state.model.js';
 import type { OrganizationDeletionStore } from '../../../../../application/models/deletions/organization-deletion-store.model.js';
@@ -95,11 +95,11 @@ export class DrizzleOrganizationDeletionUnitOfWork implements OrganizationDeleti
   }
 
   /**
-   * Lists the stops of a scheduling without tombstone whose `deleteAt` is at or before `before`,
-   * the oldest first, through their partial index. Reads without lock: the recovery locks each one
-   * in its tenant transaction and checks it again.
+   * Lists the stops without tombstone or fence by ascending organization after `after`, through
+   * their partial index. Reads without lock: the recovery locks each one in its tenant transaction
+   * and checks it again.
    */
-  public findReleasableStops(before: Date, limit: number): Promise<readonly string[]> {
+  public findStops(after: string | null, limit: number): Promise<readonly string[]> {
     return this.system.run(
       async (scope) => {
         const rows = await scope.db
@@ -107,14 +107,13 @@ export class DrizzleOrganizationDeletionUnitOfWork implements OrganizationDeleti
           .from(organizationDeletions)
           .where(
             and(
-              isNotNull(organizationDeletions.stopDeleteAt),
-              lte(organizationDeletions.stopDeleteAt, before),
-              eq(organizationDeletions.stopSequence, organizationDeletions.appliedSequence),
               eq(organizationDeletions.webhooksStopped, true),
               isNull(organizationDeletions.deletedAt),
+              eq(organizationDeletions.finalDeletionObserved, false),
+              after === null ? undefined : gt(organizationDeletions.organizationId, after),
             ),
           )
-          .orderBy(organizationDeletions.stopDeleteAt, organizationDeletions.organizationId)
+          .orderBy(organizationDeletions.organizationId)
           .limit(limit);
         return rows.map((row) => row.organizationId);
       },

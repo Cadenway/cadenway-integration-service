@@ -15,7 +15,7 @@ const scheduleKey = 'every-ten-minutes';
  */
 export class RecoverDeletedOrganizationsJobHandler implements OnApplicationBootstrap {
   // #region Properties
-  /** Reports counts only; each release is reported by the recovery as soon as it commits. */
+  /** Reports counts only; the recovery reports each release as soon as it commits. */
   private readonly logger = new Logger(RecoverDeletedOrganizationsJobHandler.name);
   // #endregion
 
@@ -59,6 +59,19 @@ export class RecoverDeletedOrganizationsJobHandler implements OnApplicationBoots
       this.logger.log(
         { jobId: job.id, pages: output.pages, recorded: output.recorded, resumed: output.resumed },
         'Missed organization deletions recorded',
+      );
+    }
+    if (output.reconciliation !== 'not-run') {
+      this.logger.log(
+        {
+          jobId: job.id,
+          reconciliation: output.reconciliation,
+          scheduled: output.scheduled,
+          released: output.released.length,
+          rescheduled: output.rescheduled,
+          fenced: output.fenced,
+        },
+        'Organization deletion stops reconciled',
       );
     }
   }

@@ -1,6 +1,8 @@
 import { InvalidOrganizationDeletionError } from '../../errors/deletions/invalid-organization-deletion.error.js';
+import type { AuthoritativeDeletionState } from '../../value-objects/deletions/authoritative-deletion-state.value-object.js';
 import type { OrganizationDeletionOutcome } from '../../value-objects/deletions/organization-deletion-outcome.value-object.js';
 import type { OrganizationDeletionSnapshot } from '../../value-objects/deletions/organization-deletion-snapshot.value-object.js';
+import type { StopReconciliationOutcome } from '../../value-objects/deletions/stop-reconciliation-outcome.value-object.js';
 
 /** Delay before the recovery checks an erasure again: 10 minutes, its own period. */
 const erasureCheckMs = 10 * 60 * 1000;
@@ -8,13 +10,10 @@ const erasureCheckMs = 10 * 60 * 1000;
 /** Longest delay between two erasure attempts: one day. */
 const maxErasureDelayMs = 24 * 60 * 60 * 1000;
 
-/** Time after the `deleteAt` of a scheduling from which a full scan may release its stop: a day. */
-const stopGraceMs = 24 * 60 * 60 * 1000;
-
 /**
  * The deletion state Integration keeps for one organization, ordered by `deletionSequence`
- * ("Ordering of the deletion events" of `asyncapi/organization-service.yaml`, `@cadenway/contracts`
- * 0.56.0):
+ * ("Ordering of the deletion events" and "Reconciliation of the stops" of
+ * `asyncapi/organization-service.yaml`, `@cadenway/contracts` 0.57.0):
  *
  * - a scheduling or a cancellation changes the state only when its sequence is greater than the
  *   highest applied, which it then becomes; an older one is `stale` (a cancellation of deletion A
@@ -24,11 +23,11 @@ const stopGraceMs = 24 * 60 * 60 * 1000;
  * - the only state effect of Integration is its inbound webhooks (the `x-consumers` entry of
  *   integration-service there): ignored from the scheduling and after the final deletion, accepted
  *   again at a cancellation;
- * - a cancellation Integration missed must not stop the webhooks for good: once a full scan of the
- *   tombstone export that started a day or more after the `deleteAt` of the scheduling found no
- *   tombstone of the organization, the deletion was cancelled (or is no longer pending) and the
- *   webhooks are accepted again (`releaseExpiredStop`), keeping the sequence applied; a late
- *   tombstone still applies, being final.
+ * - a stop is reconciled against the state organization-service answers (`reconcileStop`): an
+ *   `active` state at least as recent releases it as a cancellation, a newer `pending-deletion` is
+ *   applied as its scheduling, and `deleted` records a durable final-deletion fence that drops every
+ *   later scheduling or cancellation whatever its sequence, while `organization.deleted.v1` and the
+ *   tombstone export still apply; the fence is not the tombstone, which the answer cannot provide.
  *
  * An unfinished erasure is resumed by the recovery of missed deletions, independently of its
  * export cursor and once the queue gave up on the job: each new job is an attempt, and the next
@@ -45,12 +44,21 @@ export class OrganizationDeletion {
 
   // #region Constructor
   /**
-   * Checks the stored invariants: a tombstone stops the webhooks, an erasure needs a tombstone, and
-   * the `deleteAt` of a stop is kept only while a scheduling stops the webhooks.
+   * Checks the stored invariants: a tombstone stops the webhooks, an erasure needs a tombstone, a
+   * final sequence needs the fence, and the `deleteAt` of a stop is kept only while a scheduling
+   * stops the webhooks. A fence without stop is accepted: the previous version, which ignores the
+   * fence, can still apply a late cancellation during a rolling replacement, and the admission
+   * reads the fence as a stop.
    */
   private constructor(snapshot: OrganizationDeletionSnapshot) {
     if (!Number.isSafeInteger(snapshot.appliedSequence) || snapshot.appliedSequence < 0) {
       throw new InvalidOrganizationDeletionError('invalid-sequence');
+    }
+    if (snapshot.finalDeletionSequence !== null) {
+      OrganizationDeletion.check(snapshot.finalDeletionSequence);
+      if (!snapshot.finalDeletionObserved) {
+        throw new InvalidOrganizationDeletionError('invalid-state');
+      }
     }
     if (snapshot.deletedAt !== null && !snapshot.webhooksStopped) {
       throw new InvalidOrganizationDeletionError('invalid-state');
@@ -82,6 +90,8 @@ export class OrganizationDeletion {
       appliedSequence: 0,
       webhooksStopped: false,
       stopDeleteAt: null,
+      finalDeletionObserved: false,
+      finalDeletionSequence: null,
       deletedAt: null,
       erasedAt: null,
       erasureAttempts: 0,
@@ -92,14 +102,6 @@ export class OrganizationDeletion {
   /** Rebuilds a stored state, refusing one that breaks an invariant. */
   public static restore(snapshot: OrganizationDeletionSnapshot): OrganizationDeletion {
     return new OrganizationDeletion(snapshot);
-  }
-
-  /**
-   * The latest `deleteAt` of a stop that a full scan of the tombstone export started at
-   * `scanStartedAt` may release: a day before it.
-   */
-  public static releasableBefore(scanStartedAt: Date): Date {
-    return new Date(scanStartedAt.getTime() - stopGraceMs);
   }
 
   /** Whether the organization is deleted for good (its tombstone exists). */
@@ -113,8 +115,24 @@ export class OrganizationDeletion {
   }
 
   /**
-   * Applies `organization.deletion-scheduled.v1`: the inbound webhooks stop, until a newer
-   * cancellation or the release of a stop whose deletion never came (`releaseExpiredStop`).
+   * Whether the final deletion is known, from the tombstone or from the fence a `deleted` answer
+   * of the state lookup recorded: every later scheduling or cancellation is dropped.
+   */
+  public isFinal(): boolean {
+    return this.isDeleted() || this.snapshot.finalDeletionObserved;
+  }
+
+  /**
+   * Whether the state holds a stop the reconciliation checks: webhooks stopped by a scheduling,
+   * with neither tombstone nor fence, whether or not its `deleteAt` was recorded.
+   */
+  public awaitsReconciliation(): boolean {
+    return this.snapshot.webhooksStopped && !this.isFinal();
+  }
+
+  /**
+   * Applies `organization.deletion-scheduled.v1`, or a scheduling listed by the pending deletions
+   * export: the inbound webhooks stop, until a newer cancellation or the reconciliation of the stop.
    *
    * @param sequence - Its `deletionSequence`.
    * @param deleteAt - Its `deleteAt`, when the organization was to be deleted.
@@ -158,21 +176,53 @@ export class OrganizationDeletion {
   }
 
   /**
-   * Accepts the inbound webhooks again when a scheduling whose `deleteAt` is a day or more before
-   * `scanStartedAt` stops them, `scanStartedAt` being the start of a full scan of the tombstone
-   * export that found no tombstone of the organization: its cancellation was missed, or the deletion
-   * is no longer pending. The sequence applied is kept, so a newer event still applies. Returns the
-   * state unchanged otherwise.
+   * Reconciles the stop against the state organization-service answered for the organization
+   * (step 2 of "Reconciliation of the stops"), decided against the state held now, so an event
+   * applied since the answer was read wins:
+   *
+   * - `active` with a sequence at least the applied one releases the stop, recorded as the
+   *   cancellation of that sequence;
+   * - `pending-deletion` with a greater sequence is applied as its scheduling: the stop stays with
+   *   its `deleteAt` and sequence;
+   * - `deleted` keeps the stop and records the final-deletion fence, with its sequence when known;
+   *   the tombstone still comes only from `organization.deleted.v1` or the tombstone export;
+   * - any other answer, or a state that no longer awaits reconciliation, changes nothing.
    */
-  public releaseExpiredStop(scanStartedAt: Date): OrganizationDeletion {
-    const { stopDeleteAt } = this.snapshot;
-    if (stopDeleteAt === null) return this;
-    if (stopDeleteAt > OrganizationDeletion.releasableBefore(scanStartedAt)) return this;
-    return new OrganizationDeletion({
-      ...this.snapshot,
-      webhooksStopped: false,
-      stopDeleteAt: null,
-    });
+  public reconcileStop(
+    state: AuthoritativeDeletionState,
+  ): readonly [StopReconciliationOutcome, OrganizationDeletion] {
+    if (!this.awaitsReconciliation()) return ['kept', this];
+    const applied = this.snapshot.appliedSequence;
+    switch (state.status) {
+      case 'active':
+        if (!Number.isSafeInteger(state.sequence) || state.sequence < 0) {
+          throw new InvalidOrganizationDeletionError('invalid-sequence');
+        }
+        if (state.sequence < applied) return ['kept', this];
+        return [
+          'released',
+          new OrganizationDeletion({
+            ...this.snapshot,
+            appliedSequence: state.sequence,
+            webhooksStopped: false,
+            stopDeleteAt: null,
+          }),
+        ];
+      case 'pending-deletion': {
+        const [outcome, next] = this.transition(state.sequence, state.deleteAt);
+        return [outcome === 'applied' ? 'rescheduled' : 'kept', next];
+      }
+      case 'deleted':
+        if (state.sequence !== null) OrganizationDeletion.check(state.sequence);
+        return [
+          'fenced',
+          new OrganizationDeletion({
+            ...this.snapshot,
+            finalDeletionObserved: true,
+            finalDeletionSequence: state.sequence,
+          }),
+        ];
+    }
   }
 
   /** Records the end of the erasure; it needs the tombstone and happens once. */
@@ -215,7 +265,7 @@ export class OrganizationDeletion {
     stopDeleteAt: Date | null,
   ): readonly [OrganizationDeletionOutcome, OrganizationDeletion] {
     OrganizationDeletion.check(sequence);
-    if (this.isDeleted()) return ['dropped', this];
+    if (this.isFinal()) return ['dropped', this];
     if (sequence <= this.snapshot.appliedSequence) return ['stale', this];
     return [
       'applied',

@@ -1,5 +1,5 @@
 {
-  "id": "4fb6d83a-5c41-4b10-a5d0-bb360c04744a",
+  "id": "7e5e80a8-bbaf-401c-ae96-66137df80736",
   "prevId": "e6650f29-2dd9-478d-a023-ca45807235f5",
   "version": "7",
   "dialect": "postgresql",
@@ -265,6 +265,19 @@
           "primaryKey": false,
           "notNull": false
         },
+        "final_deletion_observed": {
+          "name": "final_deletion_observed",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "final_deletion_sequence": {
+          "name": "final_deletion_sequence",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
         "deleted_at": {
           "name": "deleted_at",
           "type": "timestamp (3) with time zone",
@@ -328,15 +341,9 @@
           "method": "btree",
           "with": {}
         },
-        "organization_deletions_stop_delete_at_index": {
-          "name": "organization_deletions_stop_delete_at_index",
+        "organization_deletions_stop_index": {
+          "name": "organization_deletions_stop_index",
           "columns": [
-            {
-              "expression": "stop_delete_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
             {
               "expression": "organization_id",
               "isExpression": false,
@@ -345,7 +352,7 @@
             }
           ],
           "isUnique": false,
-          "where": "\"organization_deletions\".\"stop_delete_at\" is not null",
+          "where": "\"organization_deletions\".\"webhooks_stopped\" and \"organization_deletions\".\"deleted_at\" is null and not \"organization_deletions\".\"final_deletion_observed\"",
           "concurrently": false,
           "method": "btree",
           "with": {}

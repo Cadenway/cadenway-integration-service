@@ -70,9 +70,11 @@ import { ApplyOrganizationDeletionEvent } from './application/use-cases/commands
 import { EraseOrganizationGitData } from './application/use-cases/commands/deletions/erase-organization-git-data/erase-organization-git-data.use-case.js';
 import { RecoverDeletedOrganizations } from './application/use-cases/commands/deletions/recover-deleted-organizations/recover-deleted-organizations.use-case.js';
 import type { DeletedOrganizationsSource } from './application/ports/outbound/organizations/deletions/deleted-organizations-source.port.js';
-import { ReleasedStopsLogAdapter } from './infrastructure/adapters/operator-reports/released-stops-log.adapter.js';
+import type { OrganizationDeletionStatesSource } from './application/ports/outbound/organizations/deletions/organization-deletion-states-source.port.js';
 import { RetiredReceiversLogAdapter } from './infrastructure/adapters/operator-reports/retired-receivers-log.adapter.js';
+import { StopReconciliationLogAdapter } from './infrastructure/adapters/operator-reports/stop-reconciliation-log.adapter.js';
 import { OrganizationDeletedOrganizations } from './infrastructure/adapters/organization-service/organization-deleted-organizations.adapter.js';
+import { OrganizationDeletionStatesAdapter } from './infrastructure/adapters/organization-service/organization-deletion-states.adapter.js';
 import { OrganizationErasureJobsProducer } from './infrastructure/jobs/pg-boss/deletions/organization-erasure-jobs.adapter.js';
 import { DrizzleOrganizationDeletionRepository } from './infrastructure/persistence/drizzle/repositories/deletions/drizzle-organization-deletion.repository.js';
 import { SqlOrganizationGitDataEraser } from './infrastructure/persistence/drizzle/repositories/deletions/sql-organization-git-data-eraser.repository.js';
@@ -86,6 +88,7 @@ const versionedLinkDispatchWorker = Symbol('GitLinkDispatchV2Worker');
 const taskAction = Symbol('GitTaskAction');
 const organizationDeletions = Symbol('OrganizationDeletionUnitOfWork');
 const deletedOrganizations = Symbol('DeletedOrganizationsSource');
+const organizationDeletionStates = Symbol('OrganizationDeletionStatesSource');
 
 /** Every queue whose jobs carry data of an organization, the erasure's own aside. */
 const erasedQueues: readonly string[] = [
@@ -99,20 +102,40 @@ const erasedQueues: readonly string[] = [
 
 /** Reads the tombstone export of organization-service, signed as Integration. */
 async function createDeletedOrganizations(config: AppConfig): Promise<DeletedOrganizationsSource> {
-  const privateJwk = config.INTERNAL_TOKEN_PRIVATE_JWK;
-  const baseUrl = config.ORGANIZATION_SERVICE_URL;
-  if (privateJwk === undefined || baseUrl === undefined) {
+  const http = await createOrganizationServiceClient(config);
+  if (http === null) {
     return {
       page: () => Promise.reject(new Error('The deleted organizations export is not configured.')),
     };
   }
+  return new OrganizationDeletedOrganizations(http);
+}
+
+/** Reads the pending deletions and the deletion states of organization-service, signed as Integration. */
+async function createOrganizationDeletionStates(
+  config: AppConfig,
+): Promise<OrganizationDeletionStatesSource> {
+  const http = await createOrganizationServiceClient(config);
+  if (http === null) {
+    const unavailable = (): Promise<never> =>
+      Promise.reject(new Error('The organization deletion states are not configured.'));
+    return { page: unavailable, lookup: unavailable };
+  }
+  return new OrganizationDeletionStatesAdapter(http);
+}
+
+/** The Integration-signed client of organization-service, or null when it is not configured. */
+async function createOrganizationServiceClient(
+  config: AppConfig,
+): Promise<InternalHttpClient | null> {
+  const privateJwk = config.INTERNAL_TOKEN_PRIVATE_JWK;
+  const baseUrl = config.ORGANIZATION_SERVICE_URL;
+  if (privateJwk === undefined || baseUrl === undefined) return null;
   const signer = await InternalTokenSigner.create({
     issuer: config.INTERNAL_TOKEN_ISSUER,
     privateJwk,
   });
-  return new OrganizationDeletedOrganizations(
-    new InternalHttpClient({ service: 'organization-service', baseUrl, signer }),
-  );
+  return new InternalHttpClient({ service: 'organization-service', baseUrl, signer });
 }
 
 async function createTaskAction(config: AppConfig): Promise<GitTaskAction> {
@@ -192,17 +215,24 @@ function linksMaintained(config: AppConfig): boolean {
         ),
     },
     {
+      provide: organizationDeletionStates,
+      inject: [CONFIG],
+      useFactory: (config: AppConfig) => createOrganizationDeletionStates(config),
+    },
+    {
       provide: RecoverDeletedOrganizations,
-      inject: [organizationDeletions, deletedOrganizations],
+      inject: [organizationDeletions, deletedOrganizations, organizationDeletionStates],
       useFactory: (
         work: DrizzleOrganizationDeletionUnitOfWork,
         source: DeletedOrganizationsSource,
+        states: OrganizationDeletionStatesSource,
       ) =>
         new RecoverDeletedOrganizations(
           work,
           source,
+          states,
           () => new Date(),
-          new ReleasedStopsLogAdapter(),
+          new StopReconciliationLogAdapter(),
         ),
     },
     {

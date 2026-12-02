@@ -3,25 +3,64 @@ import { describe, expect, it, vi } from 'vitest';
 import { OrganizationDeletion } from '../../../../../domain/aggregates/deletions/organization-deletion.aggregate.js';
 import type { DeletedOrganizationPage } from '../../../../models/deletions/deleted-organization-page.model.js';
 import type { DeletedOrganizationsSource } from '../../../../ports/outbound/organizations/deletions/deleted-organizations-source.port.js';
+import type { OrganizationDeletionStatesSource } from '../../../../ports/outbound/organizations/deletions/organization-deletion-states-source.port.js';
+import type { StopReconciliationReporter } from '../../../../ports/outbound/reports/deletions/stop-reconciliation-reporter.port.js';
 import { ApplyOrganizationDeletionEvent } from '../apply-organization-deletion-event/apply-organization-deletion-event.use-case.js';
 import { atelierNord, InMemoryOrganizationDeletions } from '../organization-deletion.fixture.js';
 import { RecoverDeletedOrganizations } from './recover-deleted-organizations.use-case.js';
 
 const studioPivot = '019a5f40-2b6d-7e1a-8c3f-5d7e9a1b3c50';
 const deletedAt = new Date('2026-11-20T03:00:00Z');
+const deleteAt = new Date('2027-01-01T10:00:00Z');
+const newerDeleteAt = new Date('2027-01-15T10:00:00Z');
 const start = new Date('2026-12-02T12:00:00Z');
+
+/** Stopped organizations of the reconciliation cases, in ascending id order. */
+const stopped = Array.from(
+  { length: 8 },
+  (_, index) => `019a5f41-0000-7000-8000-${String(index + 1).padStart(12, '0')}`,
+);
 
 function setup(pages: readonly (DeletedOrganizationPage | 'cursor-rejected')[] = []) {
   const work = new InMemoryOrganizationDeletions();
   const page = vi.fn<DeletedOrganizationsSource['page']>();
   for (const item of pages) page.mockResolvedValueOnce(item);
   page.mockResolvedValue({ items: [], nextCursor: null });
+  const pending = vi
+    .fn<OrganizationDeletionStatesSource['page']>()
+    .mockResolvedValue({ items: [], nextCursor: null });
+  const lookup = vi
+    .fn<OrganizationDeletionStatesSource['lookup']>()
+    .mockResolvedValue({ items: [], unknown: [] });
   const clock = { now: start };
-  const releases = { report: vi.fn<(organizationId: string) => void>() };
-  const recover = new RecoverDeletedOrganizations(work, { page }, () => clock.now, releases);
+  const reports = {
+    released: vi.fn<StopReconciliationReporter['released']>(),
+    unknown: vi.fn<StopReconciliationReporter['unknown']>(),
+    unavailable: vi.fn<StopReconciliationReporter['unavailable']>(),
+  };
+  const recover = new RecoverDeletedOrganizations(
+    work,
+    { page },
+    { page: pending, lookup },
+    () => clock.now,
+    reports,
+  );
   const run = () => recover.execute(new AbortController().signal);
-  return { work, page, clock, run, releases };
+  const stop = (organizationId: string, sequence: number, at: Date = deleteAt) => {
+    const [, next] = OrganizationDeletion.initial(organizationId).schedule(sequence, at);
+    work.states.set(organizationId, next);
+  };
+  const snapshot = (organizationId: string) => work.states.get(organizationId)?.snapshot;
+  return { work, page, pending, lookup, clock, run, reports, stop, snapshot };
 }
+
+const notReconciled = {
+  reconciliation: 'not-run',
+  scheduled: 0,
+  released: [],
+  rescheduled: 0,
+  fenced: 0,
+} as const;
 
 describe('RecoverDeletedOrganizations', () => {
   it('records each listed tombstone with its fence and erasure, storing the cursor between pages', async () => {
@@ -30,7 +69,16 @@ describe('RecoverDeletedOrganizations', () => {
       { items: [{ organizationId: studioPivot, deletedAt }], nextCursor: null },
     ]);
 
-    await expect(run()).resolves.toEqual({ resumed: 0, pages: 2, recorded: 2, released: [] });
+    await expect(run()).resolves.toEqual({
+      resumed: 0,
+      pages: 2,
+      recorded: 2,
+      reconciliation: 'complete',
+      scheduled: 0,
+      released: [],
+      rescheduled: 0,
+      fenced: 0,
+    });
     expect(page.mock.calls).toEqual([[null], ['cursor-1']]);
     expect(work.recovery).toEqual({
       cursor: 'cursor-1',
@@ -99,7 +147,14 @@ describe('RecoverDeletedOrganizations', () => {
     ]);
     work.recovery = { cursor: 'stale', lastFullScanAt: start, fullScanStartedAt: null };
 
-    await expect(run()).resolves.toEqual({ resumed: 0, pages: 2, recorded: 1, released: [] });
+    // The rejected cursor starts a full scan, which reconciles the stops at its end.
+    await expect(run()).resolves.toEqual({
+      resumed: 0,
+      pages: 2,
+      recorded: 1,
+      ...notReconciled,
+      reconciliation: 'complete',
+    });
     expect(page.mock.calls).toEqual([['stale'], [null]]);
     expect(work.recovery).toEqual({ cursor: null, lastFullScanAt: start, fullScanStartedAt: null });
   });
@@ -169,62 +224,216 @@ describe('RecoverDeletedOrganizations', () => {
     expect(work.recovery.cursor).toBe('cursor-1');
   });
 
-  it('accepts the webhooks again at the end of a full scan when their stop outlived its deletion by a day', async () => {
-    const { work, run } = setup([{ items: [], nextCursor: null }]);
-    const [, expired] = OrganizationDeletion.initial(atelierNord).schedule(
-      3,
-      new Date('2026-11-30T11:00:00Z'),
-    );
-    const [, recent] = OrganizationDeletion.initial(studioPivot).schedule(
-      1,
-      new Date('2026-12-01T13:00:00Z'),
-    );
-    work.states.set(atelierNord, expired);
-    work.states.set(studioPivot, recent);
+  it('applies each newer scheduling of the pending export, paged to its end, as a missed scheduling', async () => {
+    const { work, pending, lookup, run, stop, snapshot } = setup([{ items: [], nextCursor: null }]);
+    stop(studioPivot, 4);
+    pending
+      .mockResolvedValueOnce({
+        items: [{ organizationId: atelierNord, deletionSequence: 1, deleteAt }],
+        nextCursor: 'pending-1',
+      })
+      .mockResolvedValueOnce({
+        items: [{ organizationId: studioPivot, deletionSequence: 4, deleteAt: newerDeleteAt }],
+        nextCursor: null,
+      });
 
-    await expect(run()).resolves.toEqual({
-      resumed: 0,
-      pages: 1,
-      recorded: 0,
-      released: [atelierNord],
+    await expect(run()).resolves.toMatchObject({ reconciliation: 'complete', scheduled: 1 });
+    expect(pending.mock.calls).toEqual([[null], ['pending-1']]);
+    expect(snapshot(atelierNord)).toMatchObject({
+      appliedSequence: 1,
+      webhooksStopped: true,
+      stopDeleteAt: deleteAt,
     });
-    expect(work.states.get(atelierNord)?.snapshot).toMatchObject({
-      appliedSequence: 3,
-      webhooksStopped: false,
-      stopDeleteAt: null,
+    expect(work.fences).toEqual([{ organizationId: atelierNord, retire: false }]);
+    // An equal sequence is stale: the stop keeps its deleteAt.
+    expect(snapshot(studioPivot)).toMatchObject({ appliedSequence: 4, stopDeleteAt: deleteAt });
+    // Both are listed: neither is looked up.
+    expect(lookup).not.toHaveBeenCalled();
+    // A later cancellation of an older deletion is stale.
+    await expect(
+      new ApplyOrganizationDeletionEvent(work).execute({
+        kind: 'cancelled',
+        organizationId: atelierNord,
+        deletionSequence: 1,
+        occurredAt: start,
+        deleteAt: null,
+      }),
+    ).resolves.toMatchObject({ outcome: 'stale' });
+  });
+
+  it('applies each state lookup answer to an unlisted stop against the sequence held', async () => {
+    const { lookup, run, reports, stop, snapshot } = setup([{ items: [], nextCursor: null }]);
+    const [active, older, pendingNewer, pendingEqual, deletedFinal, unknown, missing, deletedNull] =
+      stopped as [string, string, string, string, string, string, string, string];
+    for (const organizationId of stopped) stop(organizationId, 3);
+    lookup.mockResolvedValueOnce({
+      items: [
+        { organizationId: active, state: { status: 'active', sequence: 3 } },
+        { organizationId: older, state: { status: 'active', sequence: 2 } },
+        {
+          organizationId: pendingNewer,
+          state: { status: 'pending-deletion', sequence: 5, deleteAt: newerDeleteAt },
+        },
+        {
+          organizationId: pendingEqual,
+          state: { status: 'pending-deletion', sequence: 3, deleteAt: newerDeleteAt },
+        },
+        { organizationId: deletedFinal, state: { status: 'deleted', sequence: 4 } },
+        { organizationId: deletedNull, state: { status: 'deleted', sequence: null } },
+      ],
+      unknown: [unknown],
     });
-    expect(work.states.get(studioPivot)?.snapshot).toMatchObject({ webhooksStopped: true });
+
+    await expect(run()).resolves.toMatchObject({
+      reconciliation: 'complete',
+      released: [active],
+      rescheduled: 1,
+      fenced: 2,
+    });
+    expect(lookup.mock.calls).toEqual([[stopped]]);
+    expect(snapshot(active)).toMatchObject({ appliedSequence: 3, webhooksStopped: false });
+    expect(reports.released).toHaveBeenCalledExactlyOnceWith(active);
+    for (const kept of [older, pendingEqual, unknown, missing]) {
+      expect(snapshot(kept)).toMatchObject({
+        appliedSequence: 3,
+        webhooksStopped: true,
+        stopDeleteAt: deleteAt,
+        finalDeletionObserved: false,
+      });
+    }
+    expect(snapshot(pendingNewer)).toMatchObject({
+      appliedSequence: 5,
+      webhooksStopped: true,
+      stopDeleteAt: newerDeleteAt,
+    });
+    expect(snapshot(deletedFinal)).toMatchObject({
+      webhooksStopped: true,
+      finalDeletionObserved: true,
+      finalDeletionSequence: 4,
+      deletedAt: null,
+    });
+    expect(snapshot(deletedNull)).toMatchObject({
+      finalDeletionObserved: true,
+      finalDeletionSequence: null,
+    });
+    expect(reports.unknown).toHaveBeenCalledExactlyOnceWith(unknown);
+    expect(reports.unavailable).not.toHaveBeenCalled();
+  });
+
+  it('decides in the transaction against the state held then, so an event applied meanwhile wins', async () => {
+    const { work, lookup, run, stop, snapshot } = setup([{ items: [], nextCursor: null }]);
+    stop(atelierNord, 3);
+    lookup.mockImplementationOnce(async () => {
+      // A newer scheduling commits between the read and the transaction that applies it.
+      await new ApplyOrganizationDeletionEvent(work).execute({
+        kind: 'scheduled',
+        organizationId: atelierNord,
+        deletionSequence: 5,
+        occurredAt: start,
+        deleteAt: newerDeleteAt,
+      });
+      return {
+        items: [{ organizationId: atelierNord, state: { status: 'active', sequence: 4 } }],
+        unknown: [],
+      };
+    });
+
+    await expect(run()).resolves.toMatchObject({ released: [] });
+    expect(snapshot(atelierNord)).toMatchObject({ appliedSequence: 5, webhooksStopped: true });
+  });
+
+  it('confirms the unlisted stops 100 at a time, those without a recorded deleteAt included', async () => {
+    const { work, pending, lookup, run } = setup([{ items: [], nextCursor: null }]);
+    const many = Array.from(
+      { length: 150 },
+      (_, index) => `019a5f42-0000-7000-8000-${String(index).padStart(12, '0')}`,
+    );
+    for (const organizationId of many) {
+      const [, next] = OrganizationDeletion.initial(organizationId).schedule(1, deleteAt);
+      // Half of them were stopped before the deleteAt of a stop was recorded.
+      work.states.set(
+        organizationId,
+        many.indexOf(organizationId) % 2 === 0
+          ? OrganizationDeletion.restore({ ...next.snapshot, stopDeleteAt: null })
+          : next,
+      );
+    }
+    pending.mockResolvedValueOnce({
+      items: [{ organizationId: many[0] ?? '', deletionSequence: 1, deleteAt }],
+      nextCursor: null,
+    });
+    lookup.mockImplementation((organizationIds) =>
+      Promise.resolve({
+        items: organizationIds.map((organizationId) => ({
+          organizationId,
+          state: { status: 'active' as const, sequence: 2 },
+        })),
+        unknown: [],
+      }),
+    );
+
+    const output = await run();
+
+    expect(lookup.mock.calls.map(([ids]) => ids.length)).toEqual([99, 50]);
+    expect(lookup.mock.calls.flatMap(([ids]) => ids)).toEqual(many.slice(1));
+    expect(output.released).toHaveLength(149);
+    expect(work.states.get(many[0] ?? '')?.snapshot.webhooksStopped).toBe(true);
+  });
+
+  it('keeps every stop and stores the end of the scan when the pending export is unavailable', async () => {
+    const { work, pending, lookup, run, reports, stop, snapshot } = setup([
+      { items: [], nextCursor: null },
+    ]);
+    stop(atelierNord, 3);
+    pending
+      .mockResolvedValueOnce({
+        items: [{ organizationId: studioPivot, deletionSequence: 2, deleteAt }],
+        nextCursor: 'pending-1',
+      })
+      .mockRejectedValueOnce(
+        new Error('The pending organization deletions export is unavailable.'),
+      );
+
+    await expect(run()).resolves.toMatchObject({ reconciliation: 'incomplete', scheduled: 1 });
+    // Step 2 never runs on a partial export.
+    expect(lookup).not.toHaveBeenCalled();
+    expect(snapshot(atelierNord)).toMatchObject({ webhooksStopped: true });
+    expect(reports.unavailable).toHaveBeenCalledExactlyOnceWith('pending-deletions');
     expect(work.recovery).toEqual({ cursor: null, lastFullScanAt: start, fullScanStartedAt: null });
   });
 
-  it('dates the release from the start of a full scan begun in an earlier run', async () => {
-    const { work, run } = setup([{ items: [], nextCursor: null }]);
-    const startedEarlier = new Date('2026-12-01T10:00:00Z');
-    work.recovery = { cursor: 'scan-7', lastFullScanAt: null, fullScanStartedAt: startedEarlier };
-    const [, stopped] = OrganizationDeletion.initial(atelierNord).schedule(
-      1,
-      new Date('2026-11-30T11:00:00Z'),
+  it('keeps the stops and records nothing more when the state lookup fails', async () => {
+    const { work, lookup, run, reports, snapshot } = setup([{ items: [], nextCursor: null }]);
+    const many = Array.from(
+      { length: 101 },
+      (_, index) => `019a5f43-0000-7000-8000-${String(index).padStart(12, '0')}`,
     );
-    work.states.set(atelierNord, stopped);
+    for (const organizationId of many) {
+      work.states.set(
+        organizationId,
+        OrganizationDeletion.initial(organizationId).schedule(1, deleteAt)[1],
+      );
+    }
+    lookup
+      .mockResolvedValueOnce({
+        items: [{ organizationId: many[0] ?? '', state: { status: 'active', sequence: 2 } }],
+        unknown: [],
+      })
+      .mockRejectedValueOnce(new Error('The organization deletion states lookup is unavailable.'));
 
-    await expect(run()).resolves.toMatchObject({ released: [] });
-    expect(work.states.get(atelierNord)?.snapshot.webhooksStopped).toBe(true);
-    expect(work.recovery).toEqual({
-      cursor: 'scan-7',
-      lastFullScanAt: startedEarlier,
-      fullScanStartedAt: null,
+    await expect(run()).resolves.toMatchObject({
+      reconciliation: 'incomplete',
+      released: [many[0]],
     });
+    expect(snapshot(many[100] ?? '')).toMatchObject({ webhooksStopped: true });
+    expect(reports.unavailable).toHaveBeenCalledExactlyOnceWith('deletion-states');
   });
 
-  it('releases no stop outside a finished full scan, nor one the scan found deleted', async () => {
-    const [, expired] = OrganizationDeletion.initial(atelierNord).schedule(
-      1,
-      new Date('2026-11-01T09:00:00Z'),
-    );
+  it('reconciles no stop outside the end of a full scan', async () => {
     const incremental = setup([{ items: [], nextCursor: null }]);
     incremental.work.recovery = { cursor: 'tail', lastFullScanAt: start, fullScanStartedAt: null };
-    incremental.work.states.set(atelierNord, expired);
-    await expect(incremental.run()).resolves.toMatchObject({ released: [] });
+    incremental.stop(atelierNord, 1);
+    await expect(incremental.run()).resolves.toMatchObject(notReconciled);
 
     const unfinished = setup(
       Array.from({ length: 20 }, (_, index) => ({
@@ -232,32 +441,57 @@ describe('RecoverDeletedOrganizations', () => {
         nextCursor: `scan-${String(index + 1)}`,
       })),
     );
-    unfinished.work.states.set(atelierNord, expired);
-    await expect(unfinished.run()).resolves.toMatchObject({ pages: 20, released: [] });
+    unfinished.stop(atelierNord, 1);
+    await expect(unfinished.run()).resolves.toMatchObject({ pages: 20, ...notReconciled });
     expect(unfinished.work.recovery.fullScanStartedAt).toEqual(start);
 
-    const full = setup([{ items: [{ organizationId: atelierNord, deletedAt }], nextCursor: null }]);
-    full.work.states.set(atelierNord, expired);
-    await expect(full.run()).resolves.toMatchObject({ recorded: 1, released: [] });
-    expect(full.work.states.get(atelierNord)?.snapshot).toMatchObject({
-      webhooksStopped: true,
-      stopDeleteAt: null,
-      deletedAt,
+    for (const { pending, lookup } of [incremental, unfinished]) {
+      expect(pending).not.toHaveBeenCalled();
+      expect(lookup).not.toHaveBeenCalled();
+    }
+  });
+
+  it('reconciles after the tombstones, never looking up an organization the scan found deleted', async () => {
+    const { lookup, run, stop, snapshot } = setup([
+      { items: [{ organizationId: atelierNord, deletedAt }], nextCursor: null },
+    ]);
+    stop(atelierNord, 1);
+
+    await expect(run()).resolves.toMatchObject({ recorded: 1, reconciliation: 'complete' });
+    expect(lookup).not.toHaveBeenCalled();
+    expect(snapshot(atelierNord)).toMatchObject({ webhooksStopped: true, deletedAt });
+  });
+
+  it('still records the tombstone of an organization fenced by an earlier reconciliation', async () => {
+    const { work, lookup, clock, run, stop, snapshot } = setup([
+      { items: [], nextCursor: null },
+      { items: [{ organizationId: atelierNord, deletedAt }], nextCursor: null },
+    ]);
+    stop(atelierNord, 1);
+    lookup.mockResolvedValueOnce({
+      items: [{ organizationId: atelierNord, state: { status: 'deleted', sequence: null } }],
+      unknown: [],
     });
+    await expect(run()).resolves.toMatchObject({ fenced: 1 });
+
+    clock.now = new Date('2026-12-02T12:10:00Z');
+    await expect(run()).resolves.toMatchObject({ recorded: 1 });
+    expect(snapshot(atelierNord)).toMatchObject({ finalDeletionObserved: true, deletedAt });
+    expect(work.erasures).toEqual([{ organizationId: atelierNord, attempt: null }]);
+    expect(work.fences.at(-1)).toEqual({ organizationId: atelierNord, retire: true });
   });
 
   it('reports each committed release at once, even when a later one of the batch fails', async () => {
-    const { work, run, releases } = setup([{ items: [], nextCursor: null }]);
-    const [, first] = OrganizationDeletion.initial(atelierNord).schedule(
-      1,
-      new Date('2026-11-29T10:00:00Z'),
-    );
-    const [, second] = OrganizationDeletion.initial(studioPivot).schedule(
-      1,
-      new Date('2026-11-30T10:00:00Z'),
-    );
-    work.states.set(atelierNord, first);
-    work.states.set(studioPivot, second);
+    const { work, lookup, run, reports, stop } = setup([{ items: [], nextCursor: null }]);
+    stop(atelierNord, 1);
+    stop(studioPivot, 1);
+    lookup.mockResolvedValueOnce({
+      items: [atelierNord, studioPivot].map((organizationId) => ({
+        organizationId,
+        state: { status: 'active' as const, sequence: 2 },
+      })),
+      unknown: [],
+    });
     const inTenant = work.inTenant.bind(work);
     vi.spyOn(work, 'inTenant').mockImplementation((organizationId, task) =>
       organizationId === studioPivot
@@ -266,9 +500,9 @@ describe('RecoverDeletedOrganizations', () => {
     );
 
     await expect(run()).rejects.toThrow('The connection was lost.');
-    expect(releases.report).toHaveBeenCalledExactlyOnceWith(atelierNord);
+    expect(reports.released).toHaveBeenCalledExactlyOnceWith(atelierNord);
     expect(work.states.get(atelierNord)?.snapshot.webhooksStopped).toBe(false);
-    // The end of the scan is not stored: the next full scan releases the other one.
+    // The end of the scan is not stored: the next run reconciles again.
     expect(work.recovery.lastFullScanAt).toBeNull();
   });
 });

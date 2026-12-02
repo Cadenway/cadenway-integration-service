@@ -2,15 +2,15 @@ import type { PoolClient } from 'pg';
 
 /** Index of `organization_deletions` that migration 0010 declares and this step builds. */
 const stopIndex: { readonly name: string; readonly definition: string } = {
-  name: 'organization_deletions_stop_delete_at_index',
-  definition: `on public.organization_deletions using btree (stop_delete_at, organization_id)
-    where stop_delete_at is not null`,
+  name: 'organization_deletions_stop_index',
+  definition: `on public.organization_deletions using btree (organization_id)
+    where webhooks_stopped and deleted_at is null and not final_deletion_observed`,
 };
 
 /**
  * Completes migration 0010 after the Drizzle transaction commits: builds the partial index of the
- * stops the recovery releases concurrently, so the deletion events and the webhook admissions that
- * write `organization_deletions` are never blocked behind the build. An index a failed earlier
+ * stops the reconciliation pages concurrently, so the deletion events and the webhook admissions
+ * that write `organization_deletions` are never blocked behind the build. An index a failed earlier
  * build left invalid is dropped concurrently and built again; a valid one is left as it is, so the
  * step runs at every start of the migrator, under the migration lock the caller holds.
  *

@@ -1388,14 +1388,12 @@ describe('integration-service wiring', () => {
     expect(response.body).toEqual({ reached: true });
   });
 
-  it('builds the stop index of the organization deletions after the migration transaction', async () => {
+  it('builds the reconciliation stop index of the organization deletions after the migration transaction', async () => {
     const indexes = await migrator.query<{ relname: string; valid: boolean }>(
       `select c.relname, i.indisvalid as valid from pg_index i join pg_class c on c.oid = i.indexrelid
-        where c.relname = 'organization_deletions_stop_delete_at_index'`,
+        where c.relname = 'organization_deletions_stop_index'`,
     );
-    expect(indexes.rows).toEqual([
-      { relname: 'organization_deletions_stop_delete_at_index', valid: true },
-    ]);
+    expect(indexes.rows).toEqual([{ relname: 'organization_deletions_stop_index', valid: true }]);
   });
 
   it('completes the Git link projection migration on links recorded before it', async () => {
