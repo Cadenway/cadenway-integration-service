@@ -1,5 +1,5 @@
 {
-  "id": "7e5e80a8-bbaf-401c-ae96-66137df80736",
+  "id": "b18dea46-8488-493d-9a09-32f2825ba389",
   "prevId": "e6650f29-2dd9-478d-a023-ca45807235f5",
   "version": "7",
   "dialect": "postgresql",
@@ -204,6 +204,33 @@
           "primaryKey": false,
           "notNull": false
         },
+        "reconciliation_generation": {
+          "name": "reconciliation_generation",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "reconciled_generation": {
+          "name": "reconciled_generation",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "reconciliation_cursor": {
+          "name": "reconciliation_cursor",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "reconciliation_export_complete": {
+          "name": "reconciliation_export_complete",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
         "updated_at": {
           "name": "updated_at",
           "type": "timestamp (3) with time zone",
@@ -274,6 +301,12 @@
         },
         "final_deletion_sequence": {
           "name": "final_deletion_sequence",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "reconciliation_listed_generation": {
+          "name": "reconciliation_listed_generation",
           "type": "integer",
           "primaryKey": false,
           "notNull": false

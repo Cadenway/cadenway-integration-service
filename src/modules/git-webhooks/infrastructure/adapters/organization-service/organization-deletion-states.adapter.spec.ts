@@ -127,10 +127,20 @@ describe('OrganizationDeletionStatesAdapter', () => {
   it.each([
     new ProblemException({ status: 404, code: 'request.not-found' }),
     new ProblemException({ status: 503, code: 'organization.unavailable' }),
-    new ProblemException({ status: 400, code: 'request.invalid' }),
   ])('fails both reads on an upstream problem %#, hiding its details', async (problem) => {
     const { adapter } = setup(problem);
     await expect(adapter.page('cursor-1')).rejects.toThrow(
+      'The pending organization deletions export is unavailable.',
+    );
+    await expect(adapter.lookup([atelierNord])).rejects.toThrow(
+      'The organization deletion states lookup is unavailable.',
+    );
+  });
+
+  it('answers cursor-rejected when the export refuses a stored cursor, and fails without one', async () => {
+    const { adapter } = setup(new ProblemException({ status: 400, code: 'request.invalid' }));
+    await expect(adapter.page('expired')).resolves.toBe('cursor-rejected');
+    await expect(adapter.page(null)).rejects.toThrow(
       'The pending organization deletions export is unavailable.',
     );
     await expect(adapter.lookup([atelierNord])).rejects.toThrow(

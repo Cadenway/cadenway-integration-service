@@ -661,6 +661,34 @@ describe('Organization deletion of Git data', () => {
     ).execute(new AbortController().signal);
   };
 
+  /** Runs the recovery ten minutes after the last full scan, which starts none. */
+  const nextRun = (
+    states: OrganizationDeletionStatesSource,
+    reports: StopReconciliationReporter,
+  ) => {
+    const page = vi
+      .fn<DeletedOrganizationsSource['page']>()
+      .mockResolvedValue({ items: [], nextCursor: null });
+    return new RecoverDeletedOrganizations(
+      work,
+      { page },
+      states,
+      () => new Date('2027-01-10T12:10:00Z'),
+      reports,
+    ).execute(new AbortController().signal);
+  };
+
+  /** Reads the reconciliation columns of the recovery row. */
+  const reconciliation = async () =>
+    (
+      await query(
+        atelierNord,
+        `select reconciliation_generation > reconciled_generation as pending,
+                reconciliation_cursor, reconciliation_export_complete
+           from organization_deletion_recovery`,
+      )
+    ).rows[0];
+
   /** Registers a receiver of the organization, without other Git data. */
   const receiver = (organizationId: string, receiverId: string) =>
     query(
@@ -854,7 +882,7 @@ describe('Organization deletion of Git data', () => {
     ['unavailable', 503, 'organization.unavailable'],
     ['not served yet', 404, 'request.not-found'],
   ] as const)(
-    'keeps every stop and records nothing when organization-service is %s',
+    'keeps every stop and retries the pending reconciliation at the next run when organization-service is %s',
     async (_, status, code) => {
       await schedule(unreachable, 1);
       const before = await stored(unreachable);
@@ -873,14 +901,66 @@ describe('Organization deletion of Git data', () => {
 
         await expect(
           fullScan(new OrganizationDeletionStatesAdapter({ fetch }), reports),
-        ).resolves.toMatchObject({ reconciliation: 'incomplete', released: [], fenced: 0 });
+        ).resolves.toMatchObject({ reconciliation: 'failed', released: [], fenced: 0 });
         expect(reports.unavailable).toHaveBeenCalledExactlyOnceWith(failing);
         expect(fetch.mock.calls.some(([path]) => path.endsWith('/lookup'))).toBe(
           failing === 'deletion-states',
         );
         expect(await stored(unreachable)).toEqual(before);
         expect(await stored(unknownStop)).toMatchObject({ webhooks_stopped: true });
+        expect(await reconciliation()).toMatchObject({
+          pending: true,
+          reconciliation_export_complete: failing === 'deletion-states',
+        });
+
+        // The next run, without a new full scan, retries and completes the same generation.
+        const retry = reads();
+        await expect(nextRun(retry, reporter())).resolves.toMatchObject({
+          pages: 1,
+          recorded: 0,
+          reconciliation: 'complete',
+        });
+        expect(retry.lookup.mock.calls.flat(2)).toContain(unreachable);
+        expect(await reconciliation()).toMatchObject({ pending: false });
+        expect(await stored(unreachable)).toEqual(before);
       }
     },
   );
+
+  it('walks a pending export longer than a run over several runs, from its stored cursor', async () => {
+    const states = reads(
+      (cursor) => {
+        const index = cursor === null ? 0 : Number(cursor);
+        return Promise.resolve({
+          items:
+            index === 0
+              ? [{ organizationId: missedScheduling, deletionSequence: 2, deleteAt }]
+              : [],
+          nextCursor: index === 24 ? null : String(index + 1),
+        });
+      },
+      (organizationIds) => Promise.resolve({ items: [], unknown: [...organizationIds] }),
+    );
+
+    await expect(fullScan(states, reporter())).resolves.toMatchObject({
+      reconciliation: 'in-progress',
+    });
+    expect(states.page).toHaveBeenCalledTimes(20);
+    expect(states.lookup).not.toHaveBeenCalled();
+    expect(await reconciliation()).toMatchObject({
+      pending: true,
+      reconciliation_cursor: '20',
+      reconciliation_export_complete: false,
+    });
+
+    await expect(nextRun(states, reporter())).resolves.toMatchObject({
+      reconciliation: 'complete',
+    });
+    expect(states.page.mock.calls.slice(20)).toEqual([['20'], ['21'], ['22'], ['23'], ['24']]);
+    // The stop listed by the first run of the generation is not looked up.
+    const looked = states.lookup.mock.calls.flat(2);
+    expect(looked).toContain(unknownStop);
+    expect(looked).not.toContain(missedScheduling);
+    expect(await reconciliation()).toMatchObject({ pending: false });
+  });
 });

@@ -374,14 +374,14 @@ describe('RecoverDeletedOrganizations', () => {
 
     const output = await run();
 
-    expect(lookup.mock.calls.map(([ids]) => ids.length)).toEqual([99, 50]);
+    expect(lookup.mock.calls.map(([ids]) => ids.length)).toEqual([100, 49]);
     expect(lookup.mock.calls.flatMap(([ids]) => ids)).toEqual(many.slice(1));
     expect(output.released).toHaveLength(149);
     expect(work.states.get(many[0] ?? '')?.snapshot.webhooksStopped).toBe(true);
   });
 
-  it('keeps every stop and stores the end of the scan when the pending export is unavailable', async () => {
-    const { work, pending, lookup, run, reports, stop, snapshot } = setup([
+  it('keeps every stop and the generation pending when the pending export is unavailable, then completes it on the next run', async () => {
+    const { work, pending, lookup, clock, run, reports, stop, snapshot } = setup([
       { items: [], nextCursor: null },
     ]);
     stop(atelierNord, 3);
@@ -394,16 +394,42 @@ describe('RecoverDeletedOrganizations', () => {
         new Error('The pending organization deletions export is unavailable.'),
       );
 
-    await expect(run()).resolves.toMatchObject({ reconciliation: 'incomplete', scheduled: 1 });
+    await expect(run()).resolves.toMatchObject({ reconciliation: 'failed', scheduled: 1 });
     // Step 2 never runs on a partial export.
     expect(lookup).not.toHaveBeenCalled();
     expect(snapshot(atelierNord)).toMatchObject({ webhooksStopped: true });
     expect(reports.unavailable).toHaveBeenCalledExactlyOnceWith('pending-deletions');
+    // The end of the scan is stored; the generation stays pending at its cursor.
     expect(work.recovery).toEqual({ cursor: null, lastFullScanAt: start, fullScanStartedAt: null });
+    expect(work.reconciliation).toEqual({
+      requested: 1,
+      completed: 0,
+      cursor: 'pending-1',
+      exportComplete: false,
+    });
+
+    // The next run, without a new full scan, goes on from the stored cursor and completes.
+    lookup.mockResolvedValueOnce({
+      items: [{ organizationId: atelierNord, state: { status: 'active', sequence: 4 } }],
+      unknown: [],
+    });
+    clock.now = new Date('2026-12-02T12:10:00Z');
+    await expect(run()).resolves.toMatchObject({
+      pages: 1,
+      reconciliation: 'complete',
+      released: [atelierNord],
+    });
+    expect(pending.mock.calls).toEqual([[null], ['pending-1'], ['pending-1']]);
+    // The organization listed by the first run is not looked up.
+    expect(lookup.mock.calls).toEqual([[[atelierNord]]]);
+    expect(work.reconciliation).toMatchObject({ requested: 1, completed: 1 });
+    await expect(run()).resolves.toMatchObject(notReconciled);
   });
 
-  it('keeps the stops and records nothing more when the state lookup fails', async () => {
-    const { work, lookup, run, reports, snapshot } = setup([{ items: [], nextCursor: null }]);
+  it('keeps the stops and the generation pending when the state lookup fails, then completes it on the next run', async () => {
+    const { work, lookup, clock, run, reports, snapshot } = setup([
+      { items: [], nextCursor: null },
+    ]);
     const many = Array.from(
       { length: 101 },
       (_, index) => `019a5f43-0000-7000-8000-${String(index).padStart(12, '0')}`,
@@ -421,15 +447,91 @@ describe('RecoverDeletedOrganizations', () => {
       })
       .mockRejectedValueOnce(new Error('The organization deletion states lookup is unavailable.'));
 
-    await expect(run()).resolves.toMatchObject({
-      reconciliation: 'incomplete',
-      released: [many[0]],
-    });
+    await expect(run()).resolves.toMatchObject({ reconciliation: 'failed', released: [many[0]] });
     expect(snapshot(many[100] ?? '')).toMatchObject({ webhooksStopped: true });
     expect(reports.unavailable).toHaveBeenCalledExactlyOnceWith('deletion-states');
+    expect(work.reconciliation).toMatchObject({ requested: 1, completed: 0, exportComplete: true });
+
+    lookup.mockResolvedValueOnce({
+      items: [{ organizationId: many[100] ?? '', state: { status: 'active', sequence: 2 } }],
+      unknown: [],
+    });
+    clock.now = new Date('2026-12-02T12:10:00Z');
+    await expect(run()).resolves.toMatchObject({
+      reconciliation: 'complete',
+      released: [many[100]],
+    });
+    expect(work.reconciliation).toMatchObject({ requested: 1, completed: 1 });
   });
 
-  it('reconciles no stop outside the end of a full scan', async () => {
+  it('walks an export longer than a run over several runs, confirming the stops only at its end', async () => {
+    const { work, pending, lookup, clock, run, stop, snapshot } = setup([
+      { items: [], nextCursor: null },
+    ]);
+    const listed = Array.from(
+      { length: 25 },
+      (_, index) => `019a5f44-0000-7000-8000-${String(index).padStart(12, '0')}`,
+    );
+    for (const organizationId of [...listed, atelierNord]) stop(organizationId, 1);
+    pending.mockImplementation((cursor) => {
+      const index = cursor === null ? 0 : Number(cursor);
+      return Promise.resolve({
+        items: [{ organizationId: listed[index] ?? '', deletionSequence: 2, deleteAt }],
+        nextCursor: index === 24 ? null : String(index + 1),
+      });
+    });
+
+    await expect(run()).resolves.toMatchObject({ reconciliation: 'in-progress', scheduled: 20 });
+    expect(pending).toHaveBeenCalledTimes(20);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(work.reconciliation).toMatchObject({ cursor: '20', exportComplete: false });
+
+    clock.now = new Date('2026-12-02T12:10:00Z');
+    await expect(run()).resolves.toMatchObject({ reconciliation: 'complete', scheduled: 5 });
+    expect(pending.mock.calls.at(20)).toEqual(['20']);
+    // Only the stop no page of this generation listed is looked up.
+    expect(lookup.mock.calls).toEqual([[[atelierNord]]]);
+    expect(snapshot(listed[24] ?? '')).toMatchObject({ appliedSequence: 2, webhooksStopped: true });
+    expect(work.reconciliation).toMatchObject({ requested: 1, completed: 1 });
+  });
+
+  it('restarts the export of the generation when organization-service rejects its stored cursor', async () => {
+    const { work, pending, clock, run } = setup([{ items: [], nextCursor: null }]);
+    pending
+      .mockResolvedValueOnce({ items: [], nextCursor: 'expired' })
+      .mockRejectedValueOnce(
+        new Error('The pending organization deletions export is unavailable.'),
+      );
+    await run();
+    expect(work.reconciliation).toMatchObject({ cursor: 'expired', completed: 0 });
+
+    pending.mockResolvedValueOnce('cursor-rejected');
+    clock.now = new Date('2026-12-02T12:10:00Z');
+    await expect(run()).resolves.toMatchObject({ reconciliation: 'complete' });
+    expect(pending.mock.calls.slice(2)).toEqual([['expired'], [null]]);
+  });
+
+  it('leaves a newer generation pending when it replaces the one a run works on', async () => {
+    const { work, pending, lookup, run } = setup([{ items: [], nextCursor: null }]);
+    pending.mockImplementationOnce(async () => {
+      // An overlapping run finishes another full scan and requests the next generation.
+      await work.completeFullScan(work.recovery);
+      return { items: [], nextCursor: null };
+    });
+
+    await expect(run()).resolves.toMatchObject({ reconciliation: 'in-progress' });
+    expect(lookup).not.toHaveBeenCalled();
+    expect(work.reconciliation).toEqual({
+      requested: 2,
+      completed: 0,
+      cursor: null,
+      exportComplete: false,
+    });
+    await expect(work.completeReconciliation(1)).resolves.toBe(false);
+    expect(work.reconciliation.completed).toBe(0);
+  });
+
+  it('reconciles nothing while no generation is pending', async () => {
     const incremental = setup([{ items: [], nextCursor: null }]);
     incremental.work.recovery = { cursor: 'tail', lastFullScanAt: start, fullScanStartedAt: null };
     incremental.stop(atelierNord, 1);
@@ -502,7 +604,7 @@ describe('RecoverDeletedOrganizations', () => {
     await expect(run()).rejects.toThrow('The connection was lost.');
     expect(reports.released).toHaveBeenCalledExactlyOnceWith(atelierNord);
     expect(work.states.get(atelierNord)?.snapshot.webhooksStopped).toBe(false);
-    // The end of the scan is not stored: the next run reconciles again.
-    expect(work.recovery.lastFullScanAt).toBeNull();
+    // The generation stays pending: the next run confirms the other one.
+    expect(work.reconciliation).toMatchObject({ requested: 1, completed: 0 });
   });
 });

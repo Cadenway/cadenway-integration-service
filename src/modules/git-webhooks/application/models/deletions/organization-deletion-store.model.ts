@@ -33,5 +33,11 @@ export interface OrganizationDeletionStore {
 
   /** Whether an erasure job of the organization is waiting, retrying or running. */
   readonly erasureRunning: () => Promise<boolean>;
+
+  /**
+   * Records that the pending deletions export listed the organization in the reconciliation
+   * `generation`, on its state row, which `lock` created; its step 2 then leaves it out.
+   */
+  readonly markListed: (generation: number) => Promise<void>;
   // #endregion
 }

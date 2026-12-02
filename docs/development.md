@@ -142,14 +142,20 @@ configuration.
 Each run of the recovery first gives a new erasure job to every tombstone whose erasure is
 unfinished and whose jobs the queue gave up on, spacing the attempts of each from 10 minutes up to
 a day, then reads the export from its cursor. Once a day it reads the export again from its first
-page, and a cursor organization-service rejects starts that scan at once. At the end of each full
-scan it reconciles the stops of the inbound webhooks with the pending deletions export and the
-deletion state lookup of organization-service (see the module's `MODULE.md`). An erasure records
-its end only once no job of the organization is waiting, retrying or running in a Git queue.
+page, and a cursor organization-service rejects starts that scan at once. Each full scan that
+reaches its end requests a reconciliation of the stops of the inbound webhooks with the pending
+deletions export and the deletion state lookup of organization-service; every run works on it,
+at most 20 export pages at a time, until it completes, so a failed read is retried ten minutes
+later (see the module's `MODULE.md`). An erasure records its end only once no job of the
+organization is waiting, retrying or running in a Git queue.
 
-Rolling back to the release before the reconciliation keeps working on its columns, but that
-release ignores the final-deletion fence: it can apply a late scheduling or cancellation of an
-organization whose final deletion a lookup already reported, until its tombstone arrives.
+Migration `0010_organization_deletion_reconciliation` only adds columns, each nullable or with a
+default and without a check, so the release before it keeps writing and loading every row during
+a rolling replacement. That release ignores the reconciliation and the final-deletion fence,
+though: it can apply a late scheduling or cancellation of an organization whose final deletion a
+lookup already reported, and its own recovery never reconciles a stop. Once
+`INTEGRATION_ORGANIZATION_DELETION_ENABLED` has been turned on (it never has been yet), this
+release is the minimum rollback target.
 
 Never roll back below this release, nor turn the flag off for good, while a deletion is pending or
 an erasure is unfinished: an earlier release ignores both. On the database of the service, as the

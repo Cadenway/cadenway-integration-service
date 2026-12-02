@@ -4,7 +4,7 @@ import {
   ListPendingOrganizationDeletionsInternalResponse,
   listPendingOrganizationDeletionsInternalQueryLimitMax,
 } from '@cadenway/contracts/validators/internal/organization-service';
-import type { InternalHttpClient } from '@cadenway/nest-common';
+import { type InternalHttpClient, ProblemException } from '@cadenway/nest-common';
 import { assertNoActiveTransaction } from '@cadenway/nest-common/database';
 
 import type { OrganizationDeletionStates } from '../../../application/models/deletions/organization-deletion-states.model.js';
@@ -30,8 +30,9 @@ const systemClaims = {
  * (`getOrganizationDeletionStatesInternal`) of organization-service, signed as the issuer
  * `integration-service` for the system actor without organization or scope, as both operations
  * require. Pending pages hold the maximum of 100 items. Requests and responses are validated
- * against the contract and organization ids are lowercased. Any answer but a valid `200` fails the
- * read with a fixed message, so no upstream or validation detail reaches the logs.
+ * against the contract and organization ids are lowercased. A `400` for a stored cursor of the export
+ * answers `cursor-rejected`; any other answer but a valid `200` fails the read with a fixed message,
+ * so no upstream or validation detail reaches the logs.
  */
 export class OrganizationDeletionStatesAdapter implements OrganizationDeletionStatesSource {
   // #region Constructor
@@ -41,7 +42,9 @@ export class OrganizationDeletionStatesAdapter implements OrganizationDeletionSt
 
   // #region Methods
   /** Reads one page of pending deletions after the cursor, outside a transaction. */
-  public async page(cursor: string | null): Promise<PendingOrganizationDeletionPage> {
+  public async page(
+    cursor: string | null,
+  ): Promise<PendingOrganizationDeletionPage | 'cursor-rejected'> {
     assertNoActiveTransaction();
     const query = new URLSearchParams({
       limit: String(listPendingOrganizationDeletionsInternalQueryLimitMax),
@@ -64,8 +67,12 @@ export class OrganizationDeletionStatesAdapter implements OrganizationDeletionSt
         };
       }
       void response.body?.cancel().catch(() => undefined);
-    } catch {
-      // Upstream problems and validation errors can carry response data: keep them out of logs.
+    } catch (error) {
+      // A stored cursor the export no longer accepts restarts it. Other upstream problems and
+      // validation errors can carry response data: keep them out of logs.
+      if (cursor !== null && error instanceof ProblemException && error.problem.status === 400) {
+        return 'cursor-rejected';
+      }
     }
     throw new Error('The pending organization deletions export is unavailable.');
   }

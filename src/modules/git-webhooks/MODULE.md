@@ -42,8 +42,10 @@ binding. See the [operator commands](../../../docs/development.md#git-binding-op
   (`final_deletion_observed`, with `final_deletion_sequence` when known), all from migration
   `0010`. The partial index of the stops without tombstone or fence is built concurrently by the
   migrator after the migrations.
-- `organization_deletion_recovery` stores the cursor of the recovery of missed deletions and its
-  daily full scans of the export.
+- `organization_deletion_recovery` stores the cursor of the recovery of missed deletions, its
+  daily full scans of the export and the reconciliation generation requested and completed, with
+  the cursor of the pending deletions export and whether it reached its end; each
+  `organization_deletions` row records the generation whose export listed it.
 
 ## API
 
@@ -102,13 +104,18 @@ organization-service as the system actor `integration-service` from its stored c
 each listed deletion the same way. It reads the export from its first page again once a day, over
 several runs if needed, and at once when organization-service rejects the stored cursor.
 
-When a full scan reaches the end of the export, before its end is stored, the recovery reconciles
-the stops ("Reconciliation of the stops" of `asyncapi/organization-service.yaml`). It pages
-`GET /internal/v1/pending-organization-deletions` to `nextCursor: null` and applies each listed
-scheduling whose sequence is greater than the applied one as a missed scheduling, recording its
-`deleteAt` and sequence. Only after a complete export, it reads
+When a full scan reaches the end of the export, storing its end requests, in the same statement,
+a new generation of the reconciliation of the stops ("Reconciliation of the stops" of
+`asyncapi/organization-service.yaml`), which replaces one still pending. Every run then works on
+the pending generation after the tombstones, until it completes. It pages
+`GET /internal/v1/pending-organization-deletions` from the cursor stored for the generation, at
+most 20 pages a run, to `nextCursor: null`, marks each listed organization as listed in the
+generation and applies each listed scheduling whose sequence is greater than the applied one as a
+missed scheduling, recording its `deleteAt` and sequence; a rejected cursor restarts the export
+within the generation. Only once the export reached its end in the generation, it reads
 `POST /internal/v1/organization-deletion-states/lookup`, 100 organizations a call, for every stop the
-export did not list, without tombstone or fence, a stop without recorded `deleteAt` included. Each
+export did not list in the generation, without tombstone or fence, a stop without recorded
+`deleteAt` included, then records the generation completed. Each
 answer is applied in the tenant transaction of its organization under the deletion lock, against
 the sequence held then: `active` with a sequence at least the applied one releases the stop and
 records that sequence as the cancellation; a newer `pending-deletion` is applied as its scheduling;
@@ -116,14 +123,19 @@ records that sequence as the cancellation; a newer `pending-deletion` is applied
 `organization.deleted.v1` or the tombstone export bring. Any other answer keeps the stop and records
 nothing; `unknown` is logged as an anomaly. Both reads go out as the system actor
 `integration-service`; a failed read, a `404` or `503` included, keeps the stops left, is logged,
-and the next full scan tries again. Each release is logged as a warning with the organization id as
-soon as it commits.
+and leaves the generation pending for the next run. Progress and completion are stored only while
+the generation is still the one requested, so an overlapping run never erases a newer request nor
+overwrites its cursor. Each release is logged as a warning with the organization id as soon as it
+commits.
 
 Rollout: Keep `GIT_LINK_EVENTS_ENABLED` off during any deployment where this release and an earlier
 one both run, during the GitOps agent's rolling replacement as during a rollback: a worker of an
 earlier release can settle a newer head on a link and leave the previous head's checks on it. Turn
 it on only once no earlier replica runs. To roll back, turn it off first, drain the link queues,
-then roll back.
+then roll back. Migration `0010` only adds columns with a default or null and no check, so the
+previous release still writes and loads every row; it ignores the reconciliation and the
+final-deletion fence. Once `INTEGRATION_ORGANIZATION_DELETION_ENABLED` has been turned on, this
+release is the minimum rollback target.
 
 ## Invariants
 

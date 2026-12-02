@@ -1,6 +1,6 @@
 /**
  * Erasures resumed, pages read and tombstones newly recorded by one run of the recovery, with what
- * the reconciliation of the stops did when the run finished a full scan.
+ * the run did to the pending reconciliation of the stops.
  */
 export interface RecoverDeletedOrganizationsOutput {
   // #region Properties
@@ -14,10 +14,12 @@ export interface RecoverDeletedOrganizationsOutput {
   readonly recorded: number;
 
   /**
-   * Whether the reconciliation of the stops ran: `not-run` outside the end of a full scan,
-   * `incomplete` when a read of organization-service failed and the stops left were kept.
+   * Where the reconciliation of the stops stands after the run: `not-run` when none is pending,
+   * `in-progress` when the run read its page budget of the pending export or a newer generation
+   * replaced it, `failed` when a read of organization-service failed (the stops left are kept and
+   * the next run tries again), `complete` once its generation completed.
    */
-  readonly reconciliation: 'not-run' | 'complete' | 'incomplete';
+  readonly reconciliation: 'not-run' | 'in-progress' | 'failed' | 'complete';
 
   /** Schedulings of the pending deletions export applied as missed schedulings (step 1). */
   readonly scheduled: number;

@@ -82,6 +82,18 @@ export class DrizzleOrganizationDeletionRepository {
   }
 
   /**
+   * Records on the state row, which `lock` created, the reconciliation generation whose pending
+   * deletions export listed the organization.
+   */
+  public async markListed(scope: Scope, organizationId: string, generation: number): Promise<void> {
+    assertTenant(scope, organizationId);
+    await scope.db
+      .update(organizationDeletions)
+      .set({ reconciliationListedGeneration: generation })
+      .where(eq(organizationDeletions.organizationId, organizationId));
+  }
+
+  /**
    * Locks every receiver of the organization behind the transactions that hold one, and with
    * `retire` disables them for good, the way an operator revocation does.
    */
