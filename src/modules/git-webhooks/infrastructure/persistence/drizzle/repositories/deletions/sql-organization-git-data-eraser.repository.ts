@@ -12,6 +12,11 @@ import type { OrganizationDataEraser } from '../../../../../application/ports/ou
 /** Rows one batch removes from one table at most. */
 const batchRows = 500;
 
+/** pg-boss job states the erasure may remove: every one but `active`, a running job. */
+const erasableJobStates = ['created', 'retry', 'completed', 'cancelled', 'failed'].map(
+  (state) => sql`${state}`,
+);
+
 /** The pg-boss suffix of a queue's dead-letter queue (`@cadenway/nest-jobs`). */
 const deadLetterSuffix = '.dead-letter';
 
@@ -21,18 +26,21 @@ const deadLetterSuffix = '.dead-letter';
  * organization, where row-level security keeps every statement in it besides its explicit filter.
  *
  * A batch first removes the jobs of the organization waiting, retried, finished or dead-lettered
- * in the queues of the service (not the running ones, nor the erasure's own), then takes the first
- * table that still holds rows of the organization and removes up to 500 of them. A batch that finds
- * nothing anywhere answers `none-left`.
+ * in the queues of the service (not the erasure's own), rechecking their state in the `DELETE`
+ * itself so a job activated meanwhile is never removed; then the first table that still holds rows
+ * of the organization, up to 500 of them; then its outbox rows the relay will never publish again
+ * (`sent`, and `failed`, the events the relay gave up on). A batch that finds nothing anywhere
+ * answers `none-left`.
  */
 export class SqlOrganizationGitDataEraser implements OrganizationDataEraser {
   // #region Properties
   /**
    * Every table of the service holding rows of an organization that the erasure empties, in the
-   * order its foreign keys require. Two stay: `organization_deletions`, the tombstone kept for
-   * good, and `outbox_events`, whose pending rows the relay still publishes and whose sent rows the
-   * kit's retention removes. The organization deletion integration spec checks that this list and
-   * these two cover every table with an `organization_id`: a new tenant table must be added here.
+   * order its foreign keys require. Two are left out: `organization_deletions`, the tombstone kept
+   * for good, and `outbox_events`, of which only the rows the relay will never publish again are
+   * erased, after this list, while its `pending` and `leased` rows are still published. The
+   * organization deletion integration spec checks that this list and these two cover every table
+   * with an `organization_id`: a new tenant table must be added here.
    */
   public static readonly order: readonly string[] = [
     'git_merge_intents',
@@ -81,6 +89,8 @@ export class SqlOrganizationGitDataEraser implements OrganizationDataEraser {
             const rows = await eraseRows(scope, table, organizationId);
             if (rows > 0) return { outcome: 'erased', table, rows };
           }
+          const outbox = await eraseSettledOutbox(scope, organizationId);
+          if (outbox > 0) return { outcome: 'erased', table: 'outbox_events', rows: outbox };
           return { outcome: 'none-left' };
         }),
     );
@@ -118,17 +128,35 @@ export class SqlOrganizationGitDataEraser implements OrganizationDataEraser {
     organizationId: string,
   ): Promise<number> {
     const names = this.queues.flatMap((queue) => [queue, `${queue}${deadLetterSuffix}`]);
+    // The state is checked again by the DELETE, which rereads a row a worker changed meanwhile.
     const result = await scope.db.execute(sql`
       delete from pgboss.job
        where (name, id) in (
          select name, id from pgboss.job
           where name = any(${`{${names.join(',')}}`}::text[])
-            and state <> 'active'
+            and state in (${sql.join(erasableJobStates, sql`, `)})
             and lower(data ->> 'organizationId') = ${organizationId}
-          limit ${batchRows})`);
+          limit ${batchRows})
+         and state in (${sql.join(erasableJobStates, sql`, `)})`);
     return result.rowCount ?? 0;
   }
   // #endregion
+}
+
+/** Removes up to a batch of the organization's outbox rows the relay will never publish again. */
+async function eraseSettledOutbox(
+  scope: TransactionScope<DatabaseSchema>,
+  organizationId: string,
+): Promise<number> {
+  const result = await scope.db.execute(sql`
+    delete from outbox_events
+     where organization_id = ${organizationId}
+       and id in (
+         select id from outbox_events
+          where organization_id = ${organizationId} and status in ('sent', 'failed')
+          limit ${batchRows})
+       and status in ('sent', 'failed')`);
+  return result.rowCount ?? 0;
 }
 
 /** Removes up to a batch of rows of one table. */

@@ -31,11 +31,17 @@ export class DrizzleGitMergeIntentUnitOfWork implements GitMergeIntentUnitOfWork
   // #endregion
 
   // #region Methods
-  /** Claims the next attempt while the intent is pending and inside Task's receipt window. */
+  /**
+   * Claims the next attempt while the intent is pending and inside Task's receipt window. The
+   * link's receiver is locked first, in the order of dispatch and of the scheduling of an
+   * organization deletion, which locks the receivers before it stops the webhooks: the stop read
+   * by `authorityEnabled` is then the committed one.
+   */
   public prepare(
     input: Parameters<GitMergeIntentUnitOfWork['prepare']>[0],
   ): ReturnType<GitMergeIntentUnitOfWork['prepare']> {
     return this.inTenant(input.organizationId, async (scope) => {
+      await lockLinkReceiver(scope, input.organizationId, input.linkId);
       const intent = await this.lock(scope, input.organizationId, input.linkId);
       if (intent?.status !== 'pending' || intent.targetStatus !== 'done') {
         return { status: 'settled' } as const;
@@ -195,6 +201,21 @@ function byLink(organizationId: string, linkId: string): ReturnType<typeof and> 
     eq(gitMergeIntents.organizationId, organizationId),
     eq(gitMergeIntents.linkId, linkId),
   );
+}
+
+/** Locks the receiver of the link shared, so a scheduling's receiver lock waits for this attempt. */
+async function lockLinkReceiver(
+  scope: TransactionScope<DatabaseSchema>,
+  organizationId: string,
+  linkId: string,
+): Promise<void> {
+  await scope.db.execute(sql`
+    select receiver.id
+      from ${gitLinks} as link
+      join ${gitWebhookReceivers} as receiver
+        on receiver.organization_id = link.organization_id and receiver.id = link.receiver_id
+     where link.organization_id = ${organizationId} and link.id = ${linkId}
+       for share of receiver`);
 }
 
 /** Reads the PostgreSQL clock that also stamped the intent. */

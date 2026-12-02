@@ -23,7 +23,8 @@ const fullScanIntervalMs = 24 * 60 * 60 * 1000;
  * It then reads `GET /internal/v1/deleted-organizations` of organization-service
  * (`listDeletedOrganizationsInternal`) from its stored cursor. Each tombstone listed is recorded
  * as an `organization.deleted.v1` without sequence, with the same receiver fence and erasure job,
- * in the tenant transaction of its organization; one already recorded changes nothing. Once a day
+ * in the tenant transaction of its organization; one already recorded changes nothing, its erasure
+ * attempts and their backoff included. Once a day
  * a full scan reads the export again from its first page, since a tombstone can sort behind the
  * stored cursor, and a cursor organization-service rejects starts one at once. The state is stored
  * after every page; the last page is read again on the next run, harmlessly. The HTTP read runs
@@ -109,12 +110,11 @@ export class RecoverDeletedOrganizations {
   private record(organizationId: string, deletedAt: Date): Promise<boolean> {
     return this.work.inTenant(organizationId, async (store) => {
       const [outcome, next] = (await store.lock()).delete(null, deletedAt);
-      if (outcome === 'applied') {
-        await store.fenceReceivers(true);
-        await store.save(next);
-      }
-      if (next.awaitsErasure()) await store.enqueueErasure();
-      return outcome === 'applied';
+      if (outcome !== 'applied') return false;
+      await store.fenceReceivers(true);
+      await store.save(next);
+      await store.enqueueErasure();
+      return true;
     });
   }
   // #endregion

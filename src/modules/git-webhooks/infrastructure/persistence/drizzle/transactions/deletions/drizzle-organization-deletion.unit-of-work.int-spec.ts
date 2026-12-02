@@ -75,6 +75,7 @@ describe('Organization deletion of Git data', () => {
   let work: DrizzleOrganizationDeletionUnitOfWork;
   let apply: ApplyOrganizationDeletionEvent;
   let eraser: SqlOrganizationGitDataEraser;
+  let migrationUrl: string;
 
   /** Runs one query in the tenant transaction of the organization. */
   const query = async (
@@ -172,6 +173,13 @@ describe('Organization deletion of Git data', () => {
           "insert into git_purged_tasks (organization_id, task_key) values ($1, 'CAD-483')",
           [organizationId],
         );
+        await client.query(
+          `insert into outbox_events (id, event_name, subject, stream, organization_id, payload, status, sent_at)
+           select uuidv7(), 'git.pr-opened.v1', 'evt.git.pr-opened.v1', 'EVENTS', $1, '{}', status,
+                  case when status = 'sent' then now() end
+             from unnest(array['pending', 'sent', 'failed']) as statuses(status)`,
+          [organizationId],
+        );
         await producer.enqueue(
           scope,
           GIT_PURGE_QUEUE.name,
@@ -182,6 +190,33 @@ describe('Organization deletion of Git data', () => {
         );
       }),
     );
+  };
+
+  /** Runs the rollback check of docs/development.md as the migrator role. */
+  const rollbackBlockers = async (): Promise<number> => {
+    const migrator = new pg.Pool({ connectionString: migrationUrl, max: 1 });
+    try {
+      const client = await migrator.connect();
+      try {
+        await client.query('begin read only');
+        await client.query("set local app.system_access = 'on'");
+        const result = await client.query<{ blocking: number }>(
+          `select
+             (select count(*) from organization_deletions
+               where erased_at is null and (deleted_at is not null or webhooks_stopped))
+           + (select count(*) from pgboss.job
+               where name = 'integration.erase-organization'
+                 and state in ('created', 'retry', 'active'))
+           as blocking`,
+        );
+        await client.query('commit');
+        return Number(result.rows[0]?.blocking);
+      } finally {
+        client.release();
+      }
+    } finally {
+      await migrator.end();
+    }
   };
 
   /** Counts the rows of every erased table and the queued jobs of the organization. */
@@ -205,7 +240,7 @@ describe('Organization deletion of Git data', () => {
     compose('up', '--detach', '--wait', '--wait-timeout', '120', 'postgres');
     const port = compose('port', 'postgres', '5432').trim().split(':').at(-1);
     if (port === undefined) throw new Error('PostgreSQL port is unavailable.');
-    const migrationUrl = `postgres://integration_migrator:integration_migrator@127.0.0.1:${port}/integration`;
+    migrationUrl = `postgres://integration_migrator:integration_migrator@127.0.0.1:${port}/integration`;
     const migrator = new pg.Pool({ connectionString: migrationUrl });
     try {
       await migrate(drizzle({ client: migrator }), { migrationsFolder: resolve('migrations') });
@@ -396,11 +431,26 @@ describe('Organization deletion of Git data', () => {
       running.jobId,
     ]);
 
+    expect(await rollbackBlockers()).toBeGreaterThan(0);
+
     const output = await erase.execute({
       organizationId: atelierNord,
       signal: new AbortController().signal,
     });
     expect(output).toMatchObject({ outcome: 'erased' });
+    // The relay still publishes the pending event; what it will never publish again is erased.
+    const outbox = await query(
+      atelierNord,
+      'select status from outbox_events where organization_id = $1',
+      [atelierNord],
+    );
+    expect(outbox.rows).toEqual([{ status: 'pending' }]);
+    // The rollback check counts the erasure job until it is no longer live.
+    expect(await rollbackBlockers()).toBe(1);
+    await query(atelierNord, "update pgboss.job set state = 'completed' where name = $1", [
+      ORGANIZATION_ERASURE_QUEUE.name,
+    ]);
+    expect(await rollbackBlockers()).toBe(0);
     expect(Object.values(await counts(atelierNord)).every((count) => count === 0)).toBe(true);
     const state = await query(atelierNord, 'select erased_at from organization_deletions');
     expect(state.rows).toEqual([{ erased_at: erasedAt }]);
@@ -513,10 +563,27 @@ describe('Organization deletion of Git data', () => {
       { state: 'created', count: 1 },
       { state: 'failed', count: 1 },
     ]);
-    // Not due yet: nothing more is queued.
+    // Not due yet: nothing more is queued, and a page listing the tombstone again keeps its backoff.
+    page.mockResolvedValueOnce({
+      items: [{ organizationId: studioPivot, deletedAt: new Date('2026-11-20T03:00:00Z') }],
+      nextCursor: null,
+    });
     clock.now = new Date('2027-01-02T12:15:00Z');
     await expect(recover.execute(new AbortController().signal)).resolves.toMatchObject({
       resumed: 0,
+      recorded: 0,
     });
+    const kept = await query(
+      studioPivot,
+      'select erasure_attempts, erasure_next_attempt_at from organization_deletions',
+    );
+    expect(kept.rows).toEqual(attempts.rows);
+    const stillQueued = await query(
+      studioPivot,
+      `select count(*)::int as count from pgboss.job
+        where name = $1 and lower(data ->> 'organizationId') = $2::text`,
+      [ORGANIZATION_ERASURE_QUEUE.name, studioPivot],
+    );
+    expect(stillQueued.rows).toEqual([{ count: 2 }]);
   });
 });

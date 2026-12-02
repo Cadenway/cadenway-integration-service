@@ -140,6 +140,22 @@ describe('RecoverDeletedOrganizations', () => {
     expect(page).toHaveBeenCalledTimes(4);
   });
 
+  it('keeps the erasure attempts and their backoff when a page lists a recorded tombstone again', async () => {
+    const listed = { items: [{ organizationId: atelierNord, deletedAt }], nextCursor: null };
+    const { work, clock, run } = setup([listed, listed, listed]);
+    work.recovery = { cursor: 'tail', lastFullScanAt: start, fullScanStartedAt: null };
+    await run();
+    work.erasures.length = 0;
+    clock.now = new Date('2026-12-02T12:10:00Z');
+    await expect(run()).resolves.toMatchObject({ resumed: 1, recorded: 0 });
+    const resumed = work.states.get(atelierNord)?.snapshot;
+
+    clock.now = new Date('2026-12-02T12:15:00Z');
+    await expect(run()).resolves.toMatchObject({ resumed: 0, recorded: 0 });
+    expect(work.states.get(atelierNord)?.snapshot).toEqual(resumed);
+    expect(work.erasures).toEqual([{ organizationId: atelierNord, attempt: 1 }]);
+  });
+
   it('keeps the stored state of a page whose read failed', async () => {
     const { work, page, run } = setup();
     work.recovery = { cursor: 'cursor-1', lastFullScanAt: start, fullScanStartedAt: null };

@@ -12,9 +12,9 @@ import type { ApplyOrganizationDeletionEventOutput } from './apply-organization-
  * An applied scheduling locks the receivers of the organization, so a delivery already admitted
  * under one commits first and every later one reads the stop. An applied final deletion retires
  * them for good, which also refuses the dispatch, check refresh and merge intent work still queued,
- * records the tombstone and queues the erasure. A final deletion that finds the tombstone of an
- * unfinished erasure queues it again (a no-op while the job row is kept), so a redelivery heals a
- * lost job. Idempotent: a redelivered event finds its sequence applied.
+ * records the tombstone and queues the erasure. A redelivery changes nothing and queues nothing:
+ * the recovery of missed deletions resumes an erasure whose job stopped, with its own backoff.
+ * Idempotent: a redelivered event finds its sequence applied.
  */
 export class ApplyOrganizationDeletionEvent {
   // #region Constructor
@@ -46,7 +46,8 @@ export class ApplyOrganizationDeletionEvent {
         if (next.snapshot.webhooksStopped) await store.fenceReceivers(next.isDeleted());
         await store.save(next);
       }
-      const erasureEnqueued = next.awaitsErasure() ? await store.enqueueErasure() : false;
+      const erasureEnqueued =
+        outcome === 'applied' && next.awaitsErasure() ? await store.enqueueErasure() : false;
       return { outcome, erasureEnqueued };
     });
   }

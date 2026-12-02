@@ -184,7 +184,9 @@ then roll back.
   event versions. It emits no event, stops only once a pass finds nothing left and resumes after a
   failure from what is left. It records its end only once no job of the organization is waiting,
   retrying or running in a Git queue, then erases what such jobs left; until then its job fails and
-  is retried. `outbox_events` keeps its pending rows for the relay.
+  is retried. Jobs are removed only in a state other than `active`, rechecked by the `DELETE`
+  itself. Of `outbox_events`, it erases the `sent` and `failed` rows of the organization and keeps
+  the `pending` and `leased` ones the relay still publishes.
 - The worker uses the same Task command ID across transport attempts. It sends no action after the
   one-hour command window. Exhausted attempts go to a dead-letter queue with fixed diagnostics.
 
@@ -226,7 +228,8 @@ then roll back.
   tombstone and the erasure job commit with the processed event id. It takes the organization
   deletion advisory lock exclusively; an applied scheduling also locks the receivers, so an
   admission, dispatch, check refresh or merge intent attempt already holding one commits first and
-  later ones read the stop, and the final deletion disables them. A task purge takes the same
+  later ones read the stop, and the final deletion disables them. A merge intent attempt locks its
+  link's receiver (shared) before its intent row, then reads the stop. A task purge takes the same
   advisory lock shared and drops itself when it finds the tombstone, so no marker commits after a
   final deletion is recorded.
 - Purge uses the same tenant and task key lock as link creation. The event receipt, marker,

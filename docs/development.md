@@ -144,13 +144,24 @@ only once no job of the organization is waiting, retrying or running in a Git qu
 
 Never roll back below this release, nor turn the flag off for good, while a deletion is pending or
 an erasure is unfinished: an earlier release ignores both. On the database of the service, as the
-migrator role, this must return `0` first:
+migrator role, this must return `0` first. It counts every pending deletion, every tombstone whose
+erasure has not recorded its end, whatever its other columns, and every erasure job still waiting,
+retrying or running. `organization_deletions` forces row-level security, so without
+`app.system_access` the migrator would see no row and read `0`:
 
 ```sql
-select count(*) from organization_deletions
- where (webhooks_stopped and deleted_at is null)
-    or (deleted_at is not null and erased_at is null);
+begin read only;
+set local app.system_access = 'on';
+select
+  (select count(*) from organization_deletions
+    where erased_at is null and (deleted_at is not null or webhooks_stopped))
++ (select count(*) from pgboss.job
+    where name = 'integration.erase-organization' and state in ('created', 'retry', 'active'))
+  as blocking;
+commit;
 ```
+
+The organization deletion integration spec runs this query.
 
 Even then, an earlier release no longer drops a late `task.purged.v1` of a deleted organization nor
 refuses its registration: prefer a fix forward.
