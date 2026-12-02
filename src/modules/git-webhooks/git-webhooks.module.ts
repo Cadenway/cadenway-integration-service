@@ -44,6 +44,7 @@ import { DrizzleGitAdmissionUnitOfWork } from './infrastructure/persistence/driz
 import { DrizzleGitWebhookBindingUnitOfWork } from './infrastructure/persistence/drizzle/transactions/bindings/drizzle-git-webhook-binding.unit-of-work.js';
 import { DrizzleGitLinkMaintenanceUnitOfWork } from './infrastructure/persistence/drizzle/transactions/maintenance/drizzle-git-link-maintenance.unit-of-work.js';
 import { DrizzleGitMergeIntentUnitOfWork } from './infrastructure/persistence/drizzle/transactions/merges/drizzle-git-merge-intent.unit-of-work.js';
+import { finishOrganizationDeletionMigration } from './infrastructure/persistence/drizzle/transactions/deletions/finish-organization-deletion-migration.unit-of-work.js';
 import { finishGitLinkProjectionMigration } from './infrastructure/persistence/drizzle/transactions/links/finish-git-link-projection.unit-of-work.js';
 import { DrizzleGitPurgeUnitOfWork } from './infrastructure/persistence/drizzle/transactions/purge/drizzle-git-purge.unit-of-work.js';
 import { GitHeadChecksJobsProducer } from './infrastructure/jobs/pg-boss/checks/git-head-checks.adapter.js';
@@ -69,6 +70,7 @@ import { ApplyOrganizationDeletionEvent } from './application/use-cases/commands
 import { EraseOrganizationGitData } from './application/use-cases/commands/deletions/erase-organization-git-data/erase-organization-git-data.use-case.js';
 import { RecoverDeletedOrganizations } from './application/use-cases/commands/deletions/recover-deleted-organizations/recover-deleted-organizations.use-case.js';
 import type { DeletedOrganizationsSource } from './application/ports/outbound/organizations/deletions/deleted-organizations-source.port.js';
+import { ReleasedStopsLogAdapter } from './infrastructure/adapters/operator-reports/released-stops-log.adapter.js';
 import { RetiredReceiversLogAdapter } from './infrastructure/adapters/operator-reports/retired-receivers-log.adapter.js';
 import { OrganizationDeletedOrganizations } from './infrastructure/adapters/organization-service/organization-deleted-organizations.adapter.js';
 import { OrganizationErasureJobsProducer } from './infrastructure/jobs/pg-boss/deletions/organization-erasure-jobs.adapter.js';
@@ -195,7 +197,13 @@ function linksMaintained(config: AppConfig): boolean {
       useFactory: (
         work: DrizzleOrganizationDeletionUnitOfWork,
         source: DeletedOrganizationsSource,
-      ) => new RecoverDeletedOrganizations(work, source, () => new Date()),
+      ) =>
+        new RecoverDeletedOrganizations(
+          work,
+          source,
+          () => new Date(),
+          new ReleasedStopsLogAdapter(),
+        ),
     },
     {
       provide: OrganizationDeletionEventsHandler,
@@ -431,10 +439,11 @@ export class GitWebhooksModule implements OnApplicationBootstrap {
   }
 
   /** Completes this capability's migrations on a migrator session outside a transaction. */
-  public static finishMigrations(
+  public static async finishMigrations(
     client: Parameters<typeof finishGitLinkProjectionMigration>[0],
   ): Promise<void> {
-    return finishGitLinkProjectionMigration(client);
+    await finishGitLinkProjectionMigration(client);
+    await finishOrganizationDeletionMigration(client);
   }
 
   /** Runs a local operator command with only the application database connection. */

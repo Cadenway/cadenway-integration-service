@@ -17,9 +17,10 @@ function setup(pages: readonly (DeletedOrganizationPage | 'cursor-rejected')[] =
   for (const item of pages) page.mockResolvedValueOnce(item);
   page.mockResolvedValue({ items: [], nextCursor: null });
   const clock = { now: start };
-  const recover = new RecoverDeletedOrganizations(work, { page }, () => clock.now);
+  const releases = { report: vi.fn<(organizationId: string) => void>() };
+  const recover = new RecoverDeletedOrganizations(work, { page }, () => clock.now, releases);
   const run = () => recover.execute(new AbortController().signal);
-  return { work, page, clock, run };
+  return { work, page, clock, run, releases };
 }
 
 describe('RecoverDeletedOrganizations', () => {
@@ -243,5 +244,31 @@ describe('RecoverDeletedOrganizations', () => {
       stopDeleteAt: null,
       deletedAt,
     });
+  });
+
+  it('reports each committed release at once, even when a later one of the batch fails', async () => {
+    const { work, run, releases } = setup([{ items: [], nextCursor: null }]);
+    const [, first] = OrganizationDeletion.initial(atelierNord).schedule(
+      1,
+      new Date('2026-11-29T10:00:00Z'),
+    );
+    const [, second] = OrganizationDeletion.initial(studioPivot).schedule(
+      1,
+      new Date('2026-11-30T10:00:00Z'),
+    );
+    work.states.set(atelierNord, first);
+    work.states.set(studioPivot, second);
+    const inTenant = work.inTenant.bind(work);
+    vi.spyOn(work, 'inTenant').mockImplementation((organizationId, task) =>
+      organizationId === studioPivot
+        ? Promise.reject(new Error('The connection was lost.'))
+        : inTenant(organizationId, task),
+    );
+
+    await expect(run()).rejects.toThrow('The connection was lost.');
+    expect(releases.report).toHaveBeenCalledExactlyOnceWith(atelierNord);
+    expect(work.states.get(atelierNord)?.snapshot.webhooksStopped).toBe(false);
+    // The end of the scan is not stored: the next full scan releases the other one.
+    expect(work.recovery.lastFullScanAt).toBeNull();
   });
 });

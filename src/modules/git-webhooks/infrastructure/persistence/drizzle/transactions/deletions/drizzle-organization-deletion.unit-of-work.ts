@@ -109,6 +109,7 @@ export class DrizzleOrganizationDeletionUnitOfWork implements OrganizationDeleti
             and(
               isNotNull(organizationDeletions.stopDeleteAt),
               lte(organizationDeletions.stopDeleteAt, before),
+              eq(organizationDeletions.stopSequence, organizationDeletions.appliedSequence),
               eq(organizationDeletions.webhooksStopped, true),
               isNull(organizationDeletions.deletedAt),
             ),

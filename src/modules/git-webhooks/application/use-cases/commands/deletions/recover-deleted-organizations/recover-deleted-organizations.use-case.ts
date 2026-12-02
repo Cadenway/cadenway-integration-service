@@ -1,5 +1,6 @@
 import { OrganizationDeletion } from '../../../../../domain/aggregates/deletions/organization-deletion.aggregate.js';
 import type { DeletedOrganizationsSource } from '../../../../ports/outbound/organizations/deletions/deleted-organizations-source.port.js';
+import type { ReleasedStopsReporter } from '../../../../ports/outbound/reports/deletions/released-stops-reporter.port.js';
 import type { OrganizationDeletionUnitOfWork } from '../../../../ports/outbound/transactions/deletions/organization-deletion-unit-of-work.port.js';
 import type { RecoverDeletedOrganizationsOutput } from './recover-deleted-organizations.output.js';
 
@@ -40,11 +41,15 @@ const maxReleased = 100;
  */
 export class RecoverDeletedOrganizations {
   // #region Constructor
-  /** Takes the unit of work of the deletion state, the tombstone export and the clock. */
+  /**
+   * Takes the unit of work of the deletion state, the tombstone export, the clock and the reporter
+   * of each committed release.
+   */
   public constructor(
     private readonly work: OrganizationDeletionUnitOfWork,
     private readonly source: DeletedOrganizationsSource,
     private readonly now: () => Date,
+    private readonly releases: ReleasedStopsReporter,
   ) {}
   // #endregion
 
@@ -137,7 +142,11 @@ export class RecoverDeletedOrganizations {
         await store.save(next);
         return true;
       });
-      if (freed) released.push(organizationId);
+      if (freed) {
+        // Reported once committed, so a later failure of the batch does not lose it.
+        this.releases.report(organizationId);
+        released.push(organizationId);
+      }
     }
     return released;
   }

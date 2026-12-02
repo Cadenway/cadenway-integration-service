@@ -67,6 +67,7 @@ export class DrizzleOrganizationDeletionRepository {
         appliedSequence,
         webhooksStopped,
         stopDeleteAt,
+        stopSequence: stopDeleteAt === null ? null : appliedSequence,
         deletedAt,
         erasedAt,
         erasureAttempts,
@@ -152,14 +153,18 @@ function assertTenant(scope: Scope, organizationId: string): void {
 
 /**
  * Maps a stored row to the aggregate. `stop_delete_at` counts only while the webhooks are stopped
- * without tombstone: the version before it was kept leaves it behind when it cancels or deletes.
+ * without tombstone by the scheduling that wrote it (`stop_sequence` equal to `applied_sequence`):
+ * the version before these columns leaves them behind when it cancels, schedules again or deletes.
  */
 function toDomain(row: Row): OrganizationDeletion {
   return OrganizationDeletion.restore({
     organizationId: row.organizationId,
     appliedSequence: row.appliedSequence,
     webhooksStopped: row.webhooksStopped,
-    stopDeleteAt: row.webhooksStopped && row.deletedAt === null ? row.stopDeleteAt : null,
+    stopDeleteAt:
+      row.webhooksStopped && row.deletedAt === null && row.stopSequence === row.appliedSequence
+        ? row.stopDeleteAt
+        : null,
     deletedAt: row.deletedAt,
     erasedAt: row.erasedAt,
     erasureAttempts: row.erasureAttempts,

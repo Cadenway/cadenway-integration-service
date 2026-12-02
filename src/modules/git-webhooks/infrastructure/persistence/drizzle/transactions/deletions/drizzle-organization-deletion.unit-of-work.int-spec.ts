@@ -39,6 +39,8 @@ const studioPivot = '019a5f40-2b6d-7e1a-8c3f-5d7e9a1b3c50';
 const missedCancellation = '019a5f40-2b6d-7e1a-8c3f-5d7e9a1b3c70';
 /** An organization whose deletion was due less than a day before the scan. */
 const recentlyDue = '019a5f40-2b6d-7e1a-8c3f-5d7e9a1b3c80';
+/** An organization whose stop the previous version cancelled and scheduled again. */
+const staleDeadline = '019a5f40-2b6d-7e1a-8c3f-5d7e9a1b3c90';
 const atelierReceiver = '019a700b-1a2b-7c3d-8e4f-5a6b7c8d9e02';
 const pivotReceiver = '019a700b-1a2b-7c3d-8e4f-5a6b7c8d9e12';
 const taskId = '019a700b-1a2b-7c3d-8e4f-5a6b7c8d9e03';
@@ -505,7 +507,9 @@ describe('Organization deletion of Git data', () => {
       .mockResolvedValueOnce({ items: [], nextCursor: null })
       .mockResolvedValue({ items: [], nextCursor: null });
     const clock = { now: new Date('2027-01-02T12:00:00Z') };
-    const recover = new RecoverDeletedOrganizations(work, { page }, () => clock.now);
+    const recover = new RecoverDeletedOrganizations(work, { page }, () => clock.now, {
+      report: vi.fn(),
+    });
 
     await expect(recover.execute(new AbortController().signal)).resolves.toEqual({
       resumed: 0,
@@ -614,7 +618,9 @@ describe('Organization deletion of Git data', () => {
     const page = vi
       .fn<DeletedOrganizationsSource['page']>()
       .mockResolvedValue({ items: [], nextCursor: null });
-    const recover = new RecoverDeletedOrganizations(work, { page }, () => scanStart);
+    const recover = new RecoverDeletedOrganizations(work, { page }, () => scanStart, {
+      report: vi.fn(),
+    });
 
     await expect(recover.execute(new AbortController().signal)).resolves.toMatchObject({
       pages: 1,
@@ -665,6 +671,57 @@ describe('Organization deletion of Git data', () => {
         stop_delete_at: null,
         deleted_at: new Date('2027-01-01T10:00:00Z'),
       },
+    ]);
+  });
+
+  it('ignores a deadline the previous version left behind when it cancelled and scheduled again', async () => {
+    await apply.execute({
+      kind: 'scheduled',
+      organizationId: staleDeadline,
+      deletionSequence: 1,
+      occurredAt: new Date('2026-12-02T12:00:00Z'),
+      deleteAt: new Date('2027-01-01T12:00:00Z'),
+    });
+    // The previous version writes neither stop_delete_at nor stop_sequence.
+    await query(
+      staleDeadline,
+      'update organization_deletions set applied_sequence = 2, webhooks_stopped = false',
+    );
+    await query(
+      staleDeadline,
+      'update organization_deletions set applied_sequence = 3, webhooks_stopped = true',
+    );
+    await work.saveRecoveryState({
+      cursor: 'cursor-1',
+      lastFullScanAt: new Date('2027-01-08T12:00:00Z'),
+      fullScanStartedAt: null,
+    });
+    const page = vi
+      .fn<DeletedOrganizationsSource['page']>()
+      .mockResolvedValue({ items: [], nextCursor: null });
+    const recover = new RecoverDeletedOrganizations(
+      work,
+      { page },
+      () => new Date('2027-01-10T12:00:00Z'),
+      { report: vi.fn() },
+    );
+
+    const output = await recover.execute(new AbortController().signal);
+
+    expect(output.released).not.toContain(staleDeadline);
+    const stale = await work.inTenant(staleDeadline, (store) => store.find());
+    expect(stale.snapshot).toMatchObject({
+      appliedSequence: 3,
+      webhooksStopped: true,
+      stopDeleteAt: null,
+    });
+    await event('cancelled', staleDeadline, 4);
+    const cancelled = await query(
+      staleDeadline,
+      'select webhooks_stopped, stop_delete_at, stop_sequence from organization_deletions',
+    );
+    expect(cancelled.rows).toEqual([
+      { webhooks_stopped: false, stop_delete_at: null, stop_sequence: null },
     ]);
   });
 });

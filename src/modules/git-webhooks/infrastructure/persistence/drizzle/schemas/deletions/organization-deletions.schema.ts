@@ -13,10 +13,11 @@ import {
 /**
  * The deletion state of each organization a deletion event reached, ordered by `deletionSequence`
  * ("Ordering of the deletion events", `asyncapi/organization-service.yaml`): whether its inbound
- * webhooks are ignored, the `deleteAt` of the scheduling that stopped them (`stop_delete_at`,
- * meaningful only while they are stopped without tombstone: a version without it leaves it behind at
- * a transition, so it has no check) and, once deleted for good, its tombstone, which is never removed, with the
- * attempts of the recovery to finish its erasure.
+ * webhooks are ignored, the `deleteAt` of the scheduling that stopped them (`stop_delete_at`) with
+ * the sequence of that scheduling (`stop_sequence`), and, once deleted for good, its tombstone, which
+ * is never removed, with the attempts of the recovery to finish its erasure. The deadline counts only
+ * while the webhooks are stopped without tombstone and `stop_sequence` equals `applied_sequence`: a
+ * version without these columns leaves them behind at its transitions, so they have no check.
  */
 export const organizationDeletions = pgTable(
   'organization_deletions',
@@ -25,6 +26,7 @@ export const organizationDeletions = pgTable(
     appliedSequence: integer('applied_sequence').notNull().default(0),
     webhooksStopped: boolean('webhooks_stopped').notNull().default(false),
     stopDeleteAt: timestamp('stop_delete_at', { withTimezone: true, precision: 3 }),
+    stopSequence: integer('stop_sequence'),
     deletedAt: timestamp('deleted_at', { withTimezone: true, precision: 3 }),
     erasedAt: timestamp('erased_at', { withTimezone: true, precision: 3 }),
     erasureAttempts: integer('erasure_attempts').notNull().default(0),
@@ -49,7 +51,8 @@ export const organizationDeletions = pgTable(
     index('organization_deletions_unfinished_erasure_index')
       .on(table.erasureNextAttemptAt.asc().nullsFirst(), table.organizationId)
       .where(sql`${table.deletedAt} is not null and ${table.erasedAt} is null`),
-    // The recovery lists, across organizations, the stops whose deletion is a day overdue.
+    // The recovery lists, across organizations, the stops whose deletion is a day overdue. Built
+    // concurrently after the migrations (finishOrganizationDeletionMigration), not by 0010.
     index('organization_deletions_stop_delete_at_index')
       .on(table.stopDeleteAt, table.organizationId)
       .where(sql`${table.stopDeleteAt} is not null`),

@@ -35,8 +35,11 @@ binding. See the [operator commands](../../../docs/development.md#git-binding-op
   `deletionSequence`, whether its inbound webhooks are stopped and, once deleted for good, its
   tombstone and the end of its erasure. The tombstone is never removed.
 - `organization_deletions` also stores the erasure attempts the recovery queued and when it checks
-  an unfinished erasure again, and the `deleteAt` of the scheduling that stopped the webhooks
-  (`stop_delete_at`, migration `0010`, read only while they are stopped without tombstone).
+  an unfinished erasure again, and the `deleteAt` of the scheduling that stopped the webhooks with
+  its sequence (`stop_delete_at`, `stop_sequence`, migration `0010`), read only while they are
+  stopped without tombstone and `stop_sequence` equals `applied_sequence`: the previous version
+  leaves both behind at its transitions. Their partial index is built concurrently by the migrator
+  after the migrations.
 - `organization_deletion_recovery` stores the cursor of the recovery of missed deletions and its
   daily full scans of the export.
 
@@ -102,8 +105,8 @@ webhooks of up to 100 organizations stopped by a scheduling whose `deleteAt` is 
 the start of that scan (kept across runs in `full_scan_started_at`), since the scan found no tombstone
 of them; the next full scan releases the others. Each release keeps the sequence applied, so a newer
 event still applies and a later `organization.deleted.v1` or tombstone still wins, and is logged as a
-warning with the organization id. A stop recorded before `stop_delete_at` existed is never released
-this way.
+warning with the organization id as soon as it commits. A stop recorded before `stop_delete_at`
+existed, or rewritten by the previous version, is never released this way.
 
 Rollout: Keep `GIT_LINK_EVENTS_ENABLED` off during any deployment where this release and an earlier
 one both run, during the GitOps agent's rolling replacement as during a rollback: a worker of an
