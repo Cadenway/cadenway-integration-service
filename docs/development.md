@@ -119,6 +119,9 @@ of the deletion events of organization-service and the ten-minute recovery of mi
 with it on, `ORGANIZATION_SERVICE_URL` and `INTERNAL_TOKEN_PRIVATE_JWK` are required. The erasure
 and recovery workers run whatever the flag, so queued jobs drain. Turn it on only once:
 
+- every replica runs this release or a later one: an earlier replica neither stops the webhooks of
+  a pending deletion nor honors a tombstone, and its workers would keep dispatching, refreshing
+  checks and submitting merge intents for the organization;
 - the broker grants the `integration` user, for each handler `organization-deletion-scheduled`,
   `organization-deletion-cancelled` and `organization-deleted` on the subjects
   `evt.organization.deletion-scheduled.v1`, `evt.organization.deletion-cancelled.v1` and
@@ -132,6 +135,25 @@ The signing credentials of the receivers of an erased organization stay in `GIT_
 which the service cannot change: the erasure removes their registration, so every delivery they sign
 is refused, and logs a warning naming their binding IDs. Remove those entries from the deployment
 configuration.
+
+Each run of the recovery first gives a new erasure job to every tombstone whose erasure is
+unfinished and whose jobs the queue gave up on, spacing the attempts of each from 10 minutes up to
+a day, then reads the export from its cursor. Once a day it reads the export again from its first
+page, and a cursor organization-service rejects starts that scan at once. An erasure records its end
+only once no job of the organization is waiting, retrying or running in a Git queue.
+
+Never roll back below this release, nor turn the flag off for good, while a deletion is pending or
+an erasure is unfinished: an earlier release ignores both. On the database of the service, as the
+migrator role, this must return `0` first:
+
+```sql
+select count(*) from organization_deletions
+ where (webhooks_stopped and deleted_at is null)
+    or (deleted_at is not null and erased_at is null);
+```
+
+Even then, an earlier release no longer drops a late `task.purged.v1` of a deleted organization nor
+refuses its registration: prefer a fix forward.
 
 ### Calling the service locally
 

@@ -1,9 +1,12 @@
 import { JobProducer, type JobsTransaction } from '@cadenway/nest-jobs/runtime';
 import { Inject, Injectable } from '@nestjs/common';
+import { sql } from 'drizzle-orm';
+
+import type { DatabaseSchema, TransactionScope } from '@cadenway/nest-common/database';
 
 import { ORGANIZATION_ERASURE_QUEUE } from '../../../../../../config/job-queues.js';
 
-/** Records the erasure job of a deleted organization in the transaction of its tombstone. */
+/** Records and inspects the erasure jobs of a deleted organization in its tenant transaction. */
 @Injectable()
 export class OrganizationErasureJobsProducer {
   // #region Constructor
@@ -13,17 +16,33 @@ export class OrganizationErasureJobsProducer {
 
   // #region Methods
   /**
-   * Enqueues the erasure of the transaction's organization once: the occurrence is the same for
-   * every call while pg-boss keeps the job row. Returns whether a runnable job was inserted.
+   * Enqueues an erasure of the transaction's organization: without `attempt`, the first one,
+   * queued once while pg-boss keeps its row; with it, the job of that recovery attempt. Returns
+   * whether a runnable job was inserted.
    */
-  public async enqueue(scope: JobsTransaction): Promise<boolean> {
+  public async enqueue(scope: JobsTransaction, attempt?: number): Promise<boolean> {
     if (scope.organizationId === null) {
       throw new Error('An organization erasure job requires a tenant transaction.');
     }
     const result = await this.producer.enqueue(scope, ORGANIZATION_ERASURE_QUEUE.name, null, {
-      occurrenceKey: 'erase',
+      occurrenceKey: attempt === undefined ? 'erase' : `erase:attempt:${String(attempt)}`,
     });
     return !result.duplicate;
+  }
+
+  /** Whether an erasure job of the transaction's organization is waiting, retrying or running. */
+  public async isRunning(scope: TransactionScope<DatabaseSchema>): Promise<boolean> {
+    if (scope.kind !== 'tenant' || scope.organizationId === null) {
+      throw new Error('An organization erasure job requires a tenant transaction.');
+    }
+    const result = await scope.db.execute<{ readonly running: boolean }>(sql`
+      select exists (
+        select 1 from pgboss.job
+         where name = ${ORGANIZATION_ERASURE_QUEUE.name}
+           and state in ('created', 'retry', 'active')
+           and lower(data ->> 'organizationId') = ${scope.organizationId}
+      ) as running`);
+    return result.rows[0]?.running === true;
   }
   // #endregion
 }

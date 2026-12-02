@@ -50,12 +50,27 @@ export class DrizzleOrganizationDeletionRepository {
 
   /** Stores a state returned by a transition of the row locked by `lock`. */
   public async save(scope: Scope, deletion: OrganizationDeletion): Promise<void> {
-    const { organizationId, appliedSequence, webhooksStopped, deletedAt, erasedAt } =
-      deletion.snapshot;
+    const {
+      organizationId,
+      appliedSequence,
+      webhooksStopped,
+      deletedAt,
+      erasedAt,
+      erasureAttempts,
+      nextErasureAttemptAt,
+    } = deletion.snapshot;
     assertTenant(scope, organizationId);
     await scope.db
       .update(organizationDeletions)
-      .set({ appliedSequence, webhooksStopped, deletedAt, erasedAt, updatedAt: sql`now()` })
+      .set({
+        appliedSequence,
+        webhooksStopped,
+        deletedAt,
+        erasedAt,
+        erasureAttempts,
+        erasureNextAttemptAt: nextErasureAttemptAt,
+        updatedAt: sql`now()`,
+      })
       .where(eq(organizationDeletions.organizationId, organizationId));
   }
 
@@ -140,5 +155,7 @@ function toDomain(row: Row): OrganizationDeletion {
     webhooksStopped: row.webhooksStopped,
     deletedAt: row.deletedAt,
     erasedAt: row.erasedAt,
+    erasureAttempts: row.erasureAttempts,
+    nextErasureAttemptAt: row.erasureNextAttemptAt,
   });
 }

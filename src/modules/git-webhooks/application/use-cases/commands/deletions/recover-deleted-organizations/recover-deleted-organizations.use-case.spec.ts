@@ -2,33 +2,43 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { DeletedOrganizationPage } from '../../../../models/deletions/deleted-organization-page.model.js';
 import type { DeletedOrganizationsSource } from '../../../../ports/outbound/organizations/deletions/deleted-organizations-source.port.js';
+import { ApplyOrganizationDeletionEvent } from '../apply-organization-deletion-event/apply-organization-deletion-event.use-case.js';
 import { atelierNord, InMemoryOrganizationDeletions } from '../organization-deletion.fixture.js';
 import { RecoverDeletedOrganizations } from './recover-deleted-organizations.use-case.js';
 
 const studioPivot = '019a5f40-2b6d-7e1a-8c3f-5d7e9a1b3c50';
 const deletedAt = new Date('2026-11-20T03:00:00Z');
+const start = new Date('2026-12-02T12:00:00Z');
 
-function setup(pages: readonly DeletedOrganizationPage[]) {
+function setup(pages: readonly (DeletedOrganizationPage | 'cursor-rejected')[] = []) {
   const work = new InMemoryOrganizationDeletions();
   const page = vi.fn<DeletedOrganizationsSource['page']>();
   for (const item of pages) page.mockResolvedValueOnce(item);
-  return { work, page, recover: new RecoverDeletedOrganizations(work, { page }) };
+  page.mockResolvedValue({ items: [], nextCursor: null });
+  const clock = { now: start };
+  const recover = new RecoverDeletedOrganizations(work, { page }, () => clock.now);
+  const run = () => recover.execute(new AbortController().signal);
+  return { work, page, clock, run };
 }
 
 describe('RecoverDeletedOrganizations', () => {
   it('records each listed tombstone with its fence and erasure, storing the cursor between pages', async () => {
-    const { work, page, recover } = setup([
+    const { work, page, run } = setup([
       { items: [{ organizationId: atelierNord, deletedAt }], nextCursor: 'cursor-1' },
       { items: [{ organizationId: studioPivot, deletedAt }], nextCursor: null },
     ]);
 
-    await expect(recover.execute(new AbortController().signal)).resolves.toEqual({
-      pages: 2,
-      recorded: 2,
-    });
+    await expect(run()).resolves.toEqual({ resumed: 0, pages: 2, recorded: 2 });
     expect(page.mock.calls).toEqual([[null], ['cursor-1']]);
-    expect(work.cursor).toBe('cursor-1');
-    expect([...work.erasures]).toEqual([atelierNord, studioPivot]);
+    expect(work.recovery).toEqual({
+      cursor: 'cursor-1',
+      lastFullScanAt: start,
+      fullScanStartedAt: null,
+    });
+    expect(work.erasures).toEqual([
+      { organizationId: atelierNord, attempt: null },
+      { organizationId: studioPivot, attempt: null },
+    ]);
     expect(work.fences).toEqual([
       { organizationId: atelierNord, retire: true },
       { organizationId: studioPivot, retire: true },
@@ -39,29 +49,104 @@ describe('RecoverDeletedOrganizations', () => {
     });
   });
 
-  it('reads the last page again from the stored cursor without recording anything twice', async () => {
-    const { work, page, recover } = setup([
+  it('goes on from the stored cursor, reading the last page again without recording anything twice', async () => {
+    const { work, page, clock, run } = setup([
       { items: [{ organizationId: atelierNord, deletedAt }], nextCursor: null },
       { items: [{ organizationId: atelierNord, deletedAt }], nextCursor: null },
     ]);
-    work.cursor = 'cursor-1';
+    work.recovery = { cursor: 'cursor-1', lastFullScanAt: start, fullScanStartedAt: null };
 
-    await recover.execute(new AbortController().signal);
-    await expect(recover.execute(new AbortController().signal)).resolves.toEqual({
-      pages: 1,
-      recorded: 0,
-    });
+    await run();
+    clock.now = new Date('2026-12-02T12:10:00Z');
+    await expect(run()).resolves.toMatchObject({ pages: 1, recorded: 0 });
     expect(page.mock.calls).toEqual([['cursor-1'], ['cursor-1']]);
     expect(work.fences).toHaveLength(1);
   });
 
-  it('keeps the cursor of a page whose read failed', async () => {
-    const { work, page, recover } = setup([]);
+  it('scans the export from its first page again once a day, over several runs if needed', async () => {
+    const lastScan = new Date('2026-12-01T11:00:00Z');
+    const pages = Array.from({ length: 21 }, (_, index) => ({
+      items: [],
+      nextCursor: index === 20 ? null : `scan-${String(index + 1)}`,
+    }));
+    const { work, page, clock, run } = setup(pages);
+    work.recovery = { cursor: 'tail', lastFullScanAt: lastScan, fullScanStartedAt: null };
+
+    await expect(run()).resolves.toMatchObject({ pages: 20 });
+    expect(page.mock.calls[0]).toEqual([null]);
+    expect(work.recovery).toEqual({
+      cursor: 'scan-20',
+      lastFullScanAt: lastScan,
+      fullScanStartedAt: start,
+    });
+
+    clock.now = new Date('2026-12-02T12:10:00Z');
+    await expect(run()).resolves.toMatchObject({ pages: 1 });
+    expect(page.mock.calls.at(-1)).toEqual(['scan-20']);
+    expect(work.recovery).toEqual({
+      cursor: 'scan-20',
+      lastFullScanAt: start,
+      fullScanStartedAt: null,
+    });
+  });
+
+  it('starts from the first page when organization-service rejects the stored cursor', async () => {
+    const { work, page, run } = setup([
+      'cursor-rejected',
+      { items: [{ organizationId: atelierNord, deletedAt }], nextCursor: null },
+    ]);
+    work.recovery = { cursor: 'stale', lastFullScanAt: start, fullScanStartedAt: null };
+
+    await expect(run()).resolves.toEqual({ resumed: 0, pages: 2, recorded: 1 });
+    expect(page.mock.calls).toEqual([['stale'], [null]]);
+    expect(work.recovery).toEqual({ cursor: null, lastFullScanAt: start, fullScanStartedAt: null });
+  });
+
+  it('resumes an unfinished erasure whose jobs stopped, spacing the next checks', async () => {
+    const { work, page, clock, run } = setup();
+    work.recovery = { cursor: 'tail', lastFullScanAt: start, fullScanStartedAt: null };
+    await new ApplyOrganizationDeletionEvent(work).execute({
+      kind: 'deleted',
+      organizationId: atelierNord,
+      deletionSequence: 2,
+      occurredAt: deletedAt,
+    });
+    work.running.add(atelierNord);
+
+    // The first erasure job is still alive: only the next check moves.
+    await expect(run()).resolves.toMatchObject({ resumed: 0 });
+    expect(work.states.get(atelierNord)?.snapshot).toMatchObject({
+      erasureAttempts: 0,
+      nextErasureAttemptAt: new Date('2026-12-02T12:10:00Z'),
+    });
+
+    // The queue gave up on it: a new attempt, then nothing until its check is due.
+    work.running.delete(atelierNord);
+    clock.now = new Date('2026-12-02T12:10:00Z');
+    await expect(run()).resolves.toMatchObject({ resumed: 1 });
+    expect(work.erasures).toEqual([
+      { organizationId: atelierNord, attempt: null },
+      { organizationId: atelierNord, attempt: 1 },
+    ]);
+    clock.now = new Date('2026-12-02T12:15:00Z');
+    await expect(run()).resolves.toMatchObject({ resumed: 0 });
+    clock.now = new Date('2026-12-02T12:20:00Z');
+    await expect(run()).resolves.toMatchObject({ resumed: 1 });
+    expect(work.states.get(atelierNord)?.snapshot).toMatchObject({
+      erasureAttempts: 2,
+      nextErasureAttemptAt: new Date('2026-12-02T12:40:00Z'),
+    });
+    // The export is read after the erasures, whatever its cursor.
+    expect(page).toHaveBeenCalledTimes(4);
+  });
+
+  it('keeps the stored state of a page whose read failed', async () => {
+    const { work, page, run } = setup();
+    work.recovery = { cursor: 'cursor-1', lastFullScanAt: start, fullScanStartedAt: null };
+    page.mockReset();
     page.mockRejectedValue(new Error('The deleted organizations export is unavailable.'));
 
-    await expect(recover.execute(new AbortController().signal)).rejects.toThrow(
-      'The deleted organizations export is unavailable.',
-    );
-    expect(work.cursor).toBeNull();
+    await expect(run()).rejects.toThrow('The deleted organizations export is unavailable.');
+    expect(work.recovery.cursor).toBe('cursor-1');
   });
 });

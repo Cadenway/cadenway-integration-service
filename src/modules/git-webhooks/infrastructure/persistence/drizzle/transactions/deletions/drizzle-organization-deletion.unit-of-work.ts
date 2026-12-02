@@ -4,13 +4,15 @@ import type {
   SystemTransactionRunner,
   TenantTransactionRunner,
 } from '@cadenway/nest-common/database';
-import { sql } from 'drizzle-orm';
+import { and, isNotNull, isNull, lte, or, sql } from 'drizzle-orm';
 
+import type { DeletedOrganizationsRecoveryState } from '../../../../../application/models/deletions/deleted-organizations-recovery-state.model.js';
 import type { OrganizationDeletionStore } from '../../../../../application/models/deletions/organization-deletion-store.model.js';
 import type { OrganizationDeletionUnitOfWork } from '../../../../../application/ports/outbound/transactions/deletions/organization-deletion-unit-of-work.port.js';
 import type { OrganizationErasureJobsProducer } from '../../../../jobs/pg-boss/deletions/organization-erasure-jobs.adapter.js';
 import type { DrizzleOrganizationDeletionRepository } from '../../repositories/deletions/drizzle-organization-deletion.repository.js';
 import { organizationDeletionRecovery } from '../../schemas/deletions/organization-deletion-recovery.schema.js';
+import { organizationDeletions } from '../../schemas/deletions/organization-deletions.schema.js';
 
 /**
  * Runs the deletion state in the tenant transaction of its organization, joining the broker
@@ -24,7 +26,7 @@ export class DrizzleOrganizationDeletionUnitOfWork implements OrganizationDeleti
     private readonly tenants: TenantTransactionRunner<DatabaseSchema>,
     private readonly system: SystemTransactionRunner<DatabaseSchema>,
     private readonly deletions: DrizzleOrganizationDeletionRepository,
-    private readonly erasures: Pick<OrganizationErasureJobsProducer, 'enqueue'>,
+    private readonly erasures: Pick<OrganizationErasureJobsProducer, 'enqueue' | 'isRunning'>,
   ) {}
   // #endregion
 
@@ -48,7 +50,8 @@ export class DrizzleOrganizationDeletionUnitOfWork implements OrganizationDeleti
           lock: () => this.deletions.lock(scope, organizationId),
           save: (deletion) => this.deletions.save(scope, deletion),
           fenceReceivers: (retire) => this.deletions.fenceReceivers(scope, organizationId, retire),
-          enqueueErasure: () => this.erasures.enqueue(scope),
+          enqueueErasure: (attempt) => this.erasures.enqueue(scope, attempt),
+          erasureRunning: () => this.erasures.isRunning(scope),
         });
       });
     if (current !== undefined) return run();
@@ -63,29 +66,66 @@ export class DrizzleOrganizationDeletionUnitOfWork implements OrganizationDeleti
     );
   }
 
-  /** Reads the stored cursor. */
-  public readRecoveryCursor(): Promise<string | null> {
+  /** Lists the due unfinished erasures across organizations, through their partial index. */
+  public findUnfinishedErasures(now: Date, limit: number): Promise<readonly string[]> {
     return this.system.run(
       async (scope) => {
         const rows = await scope.db
-          .select({ cursor: organizationDeletionRecovery.cursor })
-          .from(organizationDeletionRecovery)
-          .limit(1);
-        return rows[0]?.cursor ?? null;
+          .select({ organizationId: organizationDeletions.organizationId })
+          .from(organizationDeletions)
+          .where(
+            and(
+              isNotNull(organizationDeletions.deletedAt),
+              isNull(organizationDeletions.erasedAt),
+              or(
+                isNull(organizationDeletions.erasureNextAttemptAt),
+                lte(organizationDeletions.erasureNextAttemptAt, now),
+              ),
+            ),
+          )
+          .orderBy(
+            sql`${organizationDeletions.erasureNextAttemptAt} asc nulls first`,
+            organizationDeletions.organizationId,
+          )
+          .limit(limit);
+        return rows.map((row) => row.organizationId);
       },
       { readOnly: true },
     );
   }
 
-  /** Stores the cursor in the single row. */
-  public saveRecoveryCursor(cursor: string): Promise<void> {
+  /** Reads where the recovery stands, all null before its first run. */
+  public readRecoveryState(): Promise<DeletedOrganizationsRecoveryState> {
+    return this.system.run(
+      async (scope) => {
+        const rows = await scope.db
+          .select({
+            cursor: organizationDeletionRecovery.cursor,
+            lastFullScanAt: organizationDeletionRecovery.lastFullScanAt,
+            fullScanStartedAt: organizationDeletionRecovery.fullScanStartedAt,
+          })
+          .from(organizationDeletionRecovery)
+          .limit(1);
+        return rows[0] ?? { cursor: null, lastFullScanAt: null, fullScanStartedAt: null };
+      },
+      { readOnly: true },
+    );
+  }
+
+  /** Stores where the recovery stands in the single row. */
+  public saveRecoveryState(state: DeletedOrganizationsRecoveryState): Promise<void> {
     return this.system.run(async (scope) => {
+      const values = {
+        cursor: state.cursor,
+        lastFullScanAt: state.lastFullScanAt,
+        fullScanStartedAt: state.fullScanStartedAt,
+      };
       await scope.db
         .insert(organizationDeletionRecovery)
-        .values({ singleton: true, cursor })
+        .values({ singleton: true, ...values })
         .onConflictDoUpdate({
           target: organizationDeletionRecovery.singleton,
-          set: { cursor, updatedAt: sql`now()` },
+          set: { ...values, updatedAt: sql`now()` },
         });
     });
   }

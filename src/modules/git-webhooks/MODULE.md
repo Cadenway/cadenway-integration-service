@@ -34,7 +34,10 @@ binding. See the [operator commands](../../../docs/development.md#git-binding-op
 - `organization_deletions` stores, per organization a deletion event reached, the highest applied
   `deletionSequence`, whether its inbound webhooks are stopped and, once deleted for good, its
   tombstone and the end of its erasure. The tombstone is never removed.
-- `organization_deletion_recovery` stores the one cursor of the recovery of missed deletions.
+- `organization_deletions` also stores the erasure attempts the recovery queued and when it checks
+  an unfinished erasure again.
+- `organization_deletion_recovery` stores the cursor of the recovery of missed deletions and its
+  daily full scans of the export.
 
 ## API
 
@@ -84,10 +87,13 @@ terminal task purges.
 organization and a cancellation accepts them again, each only when its `deletionSequence` is greater
 than the highest applied; `organization.deleted.v1` is final whatever the sequence, records the
 tombstone, retires the receivers and queues `integration.erase-organization`. Every later event of
-the organization is dropped, a late `task.purged.v1` included. The system job
-`integration.recover-deleted-organizations` pages `GET /internal/v1/deleted-organizations` of
-organization-service every ten minutes as the system actor `integration-service`, from its stored
-cursor, and records each listed deletion the same way.
+the organization is dropped, a late `task.purged.v1` included. Every ten minutes, the system job
+`integration.recover-deleted-organizations` first queues a new erasure attempt for each unfinished
+erasure that is due and has no job waiting, retrying or running (attempts spaced from 10 minutes,
+doubling up to a day, per organization), then pages `GET /internal/v1/deleted-organizations` of
+organization-service as the system actor `integration-service` from its stored cursor and records
+each listed deletion the same way. It reads the export from its first page again once a day, over
+several runs if needed, and at once when organization-service rejects the stored cursor.
 
 Rollout: Keep `GIT_LINK_EVENTS_ENABLED` off during any deployment where this release and an earlier
 one both run, during the GitOps agent's rolling replacement as during a rollback: a worker of an
@@ -176,7 +182,9 @@ then roll back.
   dead-letter queues, then its merge intents, dispatch claims, delivery aliases, deliveries, links,
   check observations, repository mappings, purged task records, receivers, idempotency keys and
   event versions. It emits no event, stops only once a pass finds nothing left and resumes after a
-  failure from what is left. `outbox_events` keeps its pending rows for the relay.
+  failure from what is left. It records its end only once no job of the organization is waiting,
+  retrying or running in a Git queue, then erases what such jobs left; until then its job fails and
+  is retried. `outbox_events` keeps its pending rows for the relay.
 - The worker uses the same Task command ID across transport attempts. It sends no action after the
   one-hour command window. Exhausted attempts go to a dead-letter queue with fixed diagnostics.
 

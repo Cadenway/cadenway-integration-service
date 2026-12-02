@@ -15,5 +15,11 @@ export interface OrganizationDeletionSnapshot {
 
   /** When the erasure of its Git data completed. */
   readonly erasedAt: Date | null;
+
+  /** Erasure jobs queued again by the recovery after the first one stopped short. */
+  readonly erasureAttempts: number;
+
+  /** Earliest time the recovery checks an unfinished erasure again, null to check at once. */
+  readonly nextErasureAttemptAt: Date | null;
   // #endregion
 }

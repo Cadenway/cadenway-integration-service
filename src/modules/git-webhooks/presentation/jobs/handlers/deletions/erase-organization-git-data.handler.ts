@@ -7,7 +7,8 @@ import type { EraseOrganizationGitData } from '../../../../application/use-cases
 /**
  * Worker of `integration.erase-organization`: erases the Git data of the organization of the job
  * envelope, queued with its tombstone. A failed run keeps a fixed diagnostic and its retry resumes
- * from what is left.
+ * from what is left. A run that waits for live Git jobs of the organization fails too, so the queue
+ * retries it with backoff; once its retries run out, the recovery queues a new job.
  */
 export class EraseOrganizationGitDataJobHandler implements OnApplicationBootstrap {
   // #region Properties
@@ -45,6 +46,9 @@ export class EraseOrganizationGitDataJobHandler implements OnApplicationBootstra
       });
     } catch {
       throw new Error('Organization erasure did not complete.');
+    }
+    if (output.outcome === 'waiting') {
+      throw new Error('Organization erasure waits for live Git jobs.');
     }
     if (output.outcome === 'erased') {
       this.logger.log(

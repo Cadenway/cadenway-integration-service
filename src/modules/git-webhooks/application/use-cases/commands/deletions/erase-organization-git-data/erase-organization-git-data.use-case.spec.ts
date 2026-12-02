@@ -13,8 +13,14 @@ function setup(batches: readonly OrganizationErasureBatch[]) {
   const eraseBatch = vi.fn<OrganizationDataEraser['eraseBatch']>();
   for (const batch of batches) eraseBatch.mockResolvedValueOnce(batch);
   eraseBatch.mockResolvedValue({ outcome: 'none-left' });
+  const hasLiveJobs = vi.fn<OrganizationDataEraser['hasLiveJobs']>().mockResolvedValue(false);
   const report = vi.fn<(organizationId: string) => void>();
-  const erase = new EraseOrganizationGitData(work, { eraseBatch }, { report }, () => erasedAt);
+  const erase = new EraseOrganizationGitData(
+    work,
+    { eraseBatch, hasLiveJobs },
+    { report },
+    () => erasedAt,
+  );
   const deleteOrganization = () =>
     new ApplyOrganizationDeletionEvent(work).execute({
       kind: 'deleted',
@@ -22,7 +28,7 @@ function setup(batches: readonly OrganizationErasureBatch[]) {
       deletionSequence: 2,
       occurredAt: new Date('2027-01-01T10:00:00Z'),
     });
-  return { work, erase, eraseBatch, report, deleteOrganization };
+  return { work, erase, eraseBatch, hasLiveJobs, report, deleteOrganization };
 }
 
 describe('EraseOrganizationGitData', () => {
@@ -58,6 +64,33 @@ describe('EraseOrganizationGitData', () => {
       rows: 0,
     });
     expect(report).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for the live Git jobs of the organization, then erases what they left', async () => {
+    const { work, erase, eraseBatch, hasLiveJobs, report, deleteOrganization } = setup([
+      { outcome: 'erased', table: 'git_links', rows: 20 },
+    ]);
+    await deleteOrganization();
+    hasLiveJobs.mockResolvedValueOnce(true);
+    const signal = new AbortController().signal;
+
+    await expect(erase.execute({ organizationId: atelierNord, signal })).resolves.toEqual({
+      outcome: 'waiting',
+      batches: 1,
+      rows: 20,
+    });
+    expect(work.states.get(atelierNord)?.snapshot.erasedAt).toBeNull();
+    expect(report).not.toHaveBeenCalled();
+
+    eraseBatch
+      .mockResolvedValueOnce({ outcome: 'none-left' })
+      .mockResolvedValueOnce({ outcome: 'erased', table: 'git_dispatch_claims', rows: 1 });
+    await expect(erase.execute({ organizationId: atelierNord, signal })).resolves.toEqual({
+      outcome: 'erased',
+      batches: 1,
+      rows: 1,
+    });
+    expect(work.states.get(atelierNord)?.snapshot.erasedAt).toEqual(erasedAt);
   });
 
   it('starts no batch once its signal aborted and resumes from what is left', async () => {

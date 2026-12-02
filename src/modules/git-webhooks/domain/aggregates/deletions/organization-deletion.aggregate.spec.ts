@@ -49,6 +49,8 @@ describe('OrganizationDeletion', () => {
       webhooksStopped: true,
       deletedAt,
       erasedAt: null,
+      erasureAttempts: 0,
+      nextErasureAttemptAt: null,
     });
     expect(deleted.awaitsErasure()).toBe(true);
     expect(deleted.cancel(9)).toEqual(['dropped', deleted]);
@@ -75,6 +77,33 @@ describe('OrganizationDeletion', () => {
     expect(erased.finishErasure(new Date('2027-02-01T00:00:00Z'))).toBe(erased);
   });
 
+  it('spaces the erasure attempts of the recovery from 10 minutes, doubling up to a day', () => {
+    const now = new Date('2027-01-01T12:00:00Z');
+    const [, deleted] = OrganizationDeletion.initial(atelierNord).delete(1, deletedAt);
+    const [first, once] = deleted.retryErasure(now);
+    const [second, twice] = once.retryErasure(now);
+
+    expect(first).toBe(1);
+    expect(once.snapshot.nextErasureAttemptAt).toEqual(new Date('2027-01-01T12:10:00Z'));
+    expect(second).toBe(2);
+    expect(twice.snapshot.nextErasureAttemptAt).toEqual(new Date('2027-01-01T12:20:00Z'));
+    let many = twice;
+    for (let attempt = 0; attempt < 20; attempt += 1) [, many] = many.retryErasure(now);
+    expect(many.snapshot.nextErasureAttemptAt).toEqual(new Date('2027-01-02T12:00:00Z'));
+
+    const postponed = once.postponeErasureCheck(now);
+    expect(postponed.snapshot).toMatchObject({
+      erasureAttempts: 1,
+      nextErasureAttemptAt: new Date('2027-01-01T12:10:00Z'),
+    });
+    const erased = postponed.finishErasure(now);
+    expect(erased.snapshot.nextErasureAttemptAt).toBeNull();
+    expect(() => erased.retryErasure(now)).toThrow(InvalidOrganizationDeletionError);
+    expect(() => OrganizationDeletion.initial(atelierNord).postponeErasureCheck(now)).toThrow(
+      InvalidOrganizationDeletionError,
+    );
+  });
+
   it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
     'refuses the deletion sequence %s',
     (sequence) => {
@@ -90,6 +119,12 @@ describe('OrganizationDeletion', () => {
       InvalidOrganizationDeletionError,
     );
     expect(() => OrganizationDeletion.restore({ ...base, erasedAt: deletedAt })).toThrow(
+      InvalidOrganizationDeletionError,
+    );
+    expect(() =>
+      OrganizationDeletion.restore({ ...base, nextErasureAttemptAt: deletedAt }),
+    ).toThrow(InvalidOrganizationDeletionError);
+    expect(() => OrganizationDeletion.restore({ ...base, erasureAttempts: -1 })).toThrow(
       InvalidOrganizationDeletionError,
     );
   });

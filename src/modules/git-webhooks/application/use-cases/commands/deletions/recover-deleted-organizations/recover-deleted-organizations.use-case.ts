@@ -5,56 +5,117 @@ import type { RecoverDeletedOrganizationsOutput } from './recover-deleted-organi
 /** Pages one run reads at most (100 tombstones each); the next run goes on from the cursor. */
 const maxPages = 20;
 
+/** Unfinished erasures one run checks at most. */
+const maxResumes = 50;
+
+/** Interval between two full scans of the export from its first page: one day. */
+const fullScanIntervalMs = 24 * 60 * 60 * 1000;
+
 /**
- * Recovers the final deletions the consumer of `organization.deleted.v1` missed, from
- * `GET /internal/v1/deleted-organizations` of organization-service
- * (`listDeletedOrganizationsInternal`). Each tombstone listed is recorded as an
- * `organization.deleted.v1` without sequence, with the same receiver fence and erasure job, in the
- * tenant transaction of its organization; one already recorded changes nothing and queues its
- * unfinished erasure again.
+ * Recovers what the consumer of `organization.deleted.v1` and the erasure jobs left undone.
  *
- * The cursor is stored only once every tombstone of its page is recorded, and only when the page
- * returns a next one: the next run reads the last page again, harmlessly, then the tombstones
- * added after it. The HTTP read runs outside any transaction. Two overlapping runs record the same
- * tombstones twice, which changes nothing.
+ * It first resumes unfinished erasures, whatever the export says: each tombstone whose erasure
+ * is not recorded and whose check is due gets a new erasure job when none of its jobs is waiting,
+ * retrying or running, as the queue may have given up on the first one; the next check of each is
+ * spaced by `OrganizationDeletion.retryErasure`, so one failing erasure does not hold back the
+ * others.
+ *
+ * It then reads `GET /internal/v1/deleted-organizations` of organization-service
+ * (`listDeletedOrganizationsInternal`) from its stored cursor. Each tombstone listed is recorded
+ * as an `organization.deleted.v1` without sequence, with the same receiver fence and erasure job,
+ * in the tenant transaction of its organization; one already recorded changes nothing. Once a day
+ * a full scan reads the export again from its first page, since a tombstone can sort behind the
+ * stored cursor, and a cursor organization-service rejects starts one at once. The state is stored
+ * after every page; the last page is read again on the next run, harmlessly. The HTTP read runs
+ * outside any transaction, and two overlapping runs record the same tombstones twice, which
+ * changes nothing (review of Cadenway/cadenway-integration-service#37).
  */
 export class RecoverDeletedOrganizations {
   // #region Constructor
-  /** Takes the unit of work of the deletion state and the tombstone export. */
+  /** Takes the unit of work of the deletion state, the tombstone export and the clock. */
   public constructor(
     private readonly work: OrganizationDeletionUnitOfWork,
     private readonly source: DeletedOrganizationsSource,
+    private readonly now: () => Date,
   ) {}
   // #endregion
 
   // #region Methods
-  /** Reads the export from the stored cursor and records each tombstone. */
+  /** Resumes unfinished erasures, then reads the export and records each tombstone. */
   public async execute(signal: AbortSignal): Promise<RecoverDeletedOrganizationsOutput> {
-    let cursor = await this.work.readRecoveryCursor();
+    const now = this.now();
+    const resumed = await this.resumeErasures(now, signal);
+    let state = await this.work.readRecoveryState();
+    if (
+      state.fullScanStartedAt === null &&
+      (state.lastFullScanAt === null ||
+        now.getTime() - state.lastFullScanAt.getTime() >= fullScanIntervalMs)
+    ) {
+      state = { ...state, cursor: null, fullScanStartedAt: now };
+    }
     let pages = 0;
     let recorded = 0;
     while (pages < maxPages) {
       signal.throwIfAborted();
-      const page = await this.source.page(cursor);
+      const page = await this.source.page(state.cursor);
       pages += 1;
+      if (page === 'cursor-rejected') {
+        if (state.cursor === null)
+          throw new Error('The deleted organizations export is unavailable.');
+        state = { ...state, cursor: null, fullScanStartedAt: state.fullScanStartedAt ?? now };
+        await this.work.saveRecoveryState(state);
+        continue;
+      }
       for (const item of page.items) {
         signal.throwIfAborted();
-        const applied = await this.work.inTenant(item.organizationId, async (store) => {
-          const [outcome, next] = (await store.lock()).delete(null, item.deletedAt);
-          if (outcome === 'applied') {
-            await store.fenceReceivers(true);
-            await store.save(next);
-          }
-          if (next.awaitsErasure()) await store.enqueueErasure();
-          return outcome === 'applied';
-        });
-        if (applied) recorded += 1;
+        if (await this.record(item.organizationId, item.deletedAt)) recorded += 1;
       }
-      if (page.nextCursor === null) break;
-      await this.work.saveRecoveryCursor(page.nextCursor);
-      cursor = page.nextCursor;
+      if (page.nextCursor === null) {
+        if (state.fullScanStartedAt !== null) {
+          state = { ...state, lastFullScanAt: state.fullScanStartedAt, fullScanStartedAt: null };
+        }
+        await this.work.saveRecoveryState(state);
+        break;
+      }
+      state = { ...state, cursor: page.nextCursor };
+      await this.work.saveRecoveryState(state);
     }
-    return { pages, recorded };
+    return { resumed, pages, recorded };
+  }
+
+  /** Queues a new job for each due unfinished erasure that has none alive. */
+  private async resumeErasures(now: Date, signal: AbortSignal): Promise<number> {
+    let resumed = 0;
+    for (const organizationId of await this.work.findUnfinishedErasures(now, maxResumes)) {
+      signal.throwIfAborted();
+      const queued = await this.work.inTenant(organizationId, async (store) => {
+        const state = await store.lock();
+        if (!state.awaitsErasure()) return false;
+        if (await store.erasureRunning()) {
+          await store.save(state.postponeErasureCheck(now));
+          return false;
+        }
+        const [attempt, next] = state.retryErasure(now);
+        await store.enqueueErasure(attempt);
+        await store.save(next);
+        return true;
+      });
+      if (queued) resumed += 1;
+    }
+    return resumed;
+  }
+
+  /** Records one tombstone of the export like a final deletion. */
+  private record(organizationId: string, deletedAt: Date): Promise<boolean> {
+    return this.work.inTenant(organizationId, async (store) => {
+      const [outcome, next] = (await store.lock()).delete(null, deletedAt);
+      if (outcome === 'applied') {
+        await store.fenceReceivers(true);
+        await store.save(next);
+      }
+      if (next.awaitsErasure()) await store.enqueueErasure();
+      return outcome === 'applied';
+    });
   }
   // #endregion
 }

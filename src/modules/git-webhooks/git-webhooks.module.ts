@@ -195,7 +195,7 @@ function linksMaintained(config: AppConfig): boolean {
       useFactory: (
         work: DrizzleOrganizationDeletionUnitOfWork,
         source: DeletedOrganizationsSource,
-      ) => new RecoverDeletedOrganizations(work, source),
+      ) => new RecoverDeletedOrganizations(work, source, () => new Date()),
     },
     {
       provide: OrganizationDeletionEventsHandler,

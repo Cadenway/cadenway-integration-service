@@ -1,4 +1,5 @@
 import { OrganizationDeletion } from '../../../../domain/aggregates/deletions/organization-deletion.aggregate.js';
+import type { DeletedOrganizationsRecoveryState } from '../../../models/deletions/deleted-organizations-recovery-state.model.js';
 import type { OrganizationDeletionStore } from '../../../models/deletions/organization-deletion-store.model.js';
 import type { OrganizationDeletionUnitOfWork } from '../../../ports/outbound/transactions/deletions/organization-deletion-unit-of-work.port.js';
 
@@ -14,11 +15,19 @@ export class InMemoryOrganizationDeletions implements OrganizationDeletionUnitOf
   /** Receiver fences taken, per organization, with `retire` when they were disabled. */
   public readonly fences: { readonly organizationId: string; readonly retire: boolean }[] = [];
 
-  /** Organizations whose erasure job is queued, at most once each. */
-  public readonly erasures = new Set<string>();
+  /** Erasure jobs queued: `erase` once per organization, then one per recovery attempt. */
+  public readonly erasures: { readonly organizationId: string; readonly attempt: number | null }[] =
+    [];
 
-  /** Stored recovery cursor. */
-  public cursor: string | null = null;
+  /** Organizations with an erasure job waiting, retrying or running. */
+  public readonly running = new Set<string>();
+
+  /** Stored recovery state. */
+  public recovery: DeletedOrganizationsRecoveryState = {
+    cursor: null,
+    lastFullScanAt: null,
+    fullScanStartedAt: null,
+  };
   // #endregion
 
   // #region Methods
@@ -29,7 +38,7 @@ export class InMemoryOrganizationDeletions implements OrganizationDeletionUnitOf
   ): Promise<T> {
     let state = this.states.get(organizationId) ?? OrganizationDeletion.initial(organizationId);
     const fences: { readonly organizationId: string; readonly retire: boolean }[] = [];
-    const pending = { erasure: false };
+    const erasures: { readonly organizationId: string; readonly attempt: number | null }[] = [];
     const result = await work({
       find: () => Promise.resolve(state),
       lock: () => Promise.resolve(state),
@@ -41,25 +50,49 @@ export class InMemoryOrganizationDeletions implements OrganizationDeletionUnitOf
         fences.push({ organizationId, retire });
         return Promise.resolve();
       },
-      enqueueErasure: () => {
-        pending.erasure = !this.erasures.has(organizationId);
-        return Promise.resolve(pending.erasure);
+      enqueueErasure: (attempt) => {
+        const job = { organizationId, attempt: attempt ?? null };
+        const queued = !this.erasures.some(
+          (existing) =>
+            existing.organizationId === organizationId && existing.attempt === job.attempt,
+        );
+        if (queued) erasures.push(job);
+        return Promise.resolve(queued);
       },
+      erasureRunning: () => Promise.resolve(this.running.has(organizationId)),
     });
     this.states.set(organizationId, state);
     this.fences.push(...fences);
-    if (pending.erasure) this.erasures.add(organizationId);
+    this.erasures.push(...erasures);
     return result;
   }
 
-  /** Reads the stored cursor. */
-  public readRecoveryCursor(): Promise<string | null> {
-    return Promise.resolve(this.cursor);
+  /** Lists the unfinished erasures due at `now`, never checked first. */
+  public findUnfinishedErasures(now: Date, limit: number): Promise<readonly string[]> {
+    const due = [...this.states.values()]
+      .filter(
+        (state) =>
+          state.awaitsErasure() &&
+          (state.snapshot.nextErasureAttemptAt === null ||
+            state.snapshot.nextErasureAttemptAt <= now),
+      )
+      .sort(
+        (left, right) =>
+          (left.snapshot.nextErasureAttemptAt?.getTime() ?? -1) -
+          (right.snapshot.nextErasureAttemptAt?.getTime() ?? -1),
+      )
+      .map((state) => state.snapshot.organizationId);
+    return Promise.resolve(due.slice(0, limit));
   }
 
-  /** Stores the cursor. */
-  public saveRecoveryCursor(cursor: string): Promise<void> {
-    this.cursor = cursor;
+  /** Reads the stored recovery state. */
+  public readRecoveryState(): Promise<DeletedOrganizationsRecoveryState> {
+    return Promise.resolve(this.recovery);
+  }
+
+  /** Stores the recovery state. */
+  public saveRecoveryState(state: DeletedOrganizationsRecoveryState): Promise<void> {
+    this.recovery = state;
     return Promise.resolve();
   }
   // #endregion

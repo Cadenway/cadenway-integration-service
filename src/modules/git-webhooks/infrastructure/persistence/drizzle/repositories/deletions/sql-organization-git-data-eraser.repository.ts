@@ -86,6 +86,32 @@ export class SqlOrganizationGitDataEraser implements OrganizationDataEraser {
     );
   }
 
+  /** Whether a job of the organization is waiting, retrying or running in a Git queue. */
+  public hasLiveJobs(organizationId: string): Promise<boolean> {
+    return runWithOrganizationContext(
+      {
+        organizationId,
+        actor: { type: 'system', id: 'integration-service' },
+        role: null,
+        scopes: [],
+      },
+      () =>
+        this.runner.run(
+          async (scope) => {
+            const result = await scope.db.execute<{ readonly live: boolean }>(sql`
+              select exists (
+                select 1 from pgboss.job
+                 where name = any(${`{${this.queues.join(',')}}`}::text[])
+                   and state in ('created', 'retry', 'active')
+                   and lower(data ->> 'organizationId') = ${organizationId}
+              ) as live`);
+            return result.rows[0]?.live === true;
+          },
+          { readOnly: true },
+        ),
+    );
+  }
+
   /** Removes up to a batch of the organization's jobs that are not running. */
   private async eraseJobs(
     scope: TransactionScope<DatabaseSchema>,

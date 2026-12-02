@@ -363,6 +363,39 @@ describe('Organization deletion of Git data', () => {
     spy.mockRestore();
     expect(await counts(atelierNord)).toMatchObject({ jobs: 0, git_links: 1001 });
 
+    // A Git job of the organization still running keeps the erasure from recording its end.
+    const running = await inOrganization(atelierNord, () =>
+      tenants.run((scope) =>
+        producer.enqueue(
+          scope,
+          GIT_DISPATCH_QUEUE.name,
+          { taskKey: 'CAD-482' },
+          {
+            occurrenceKey: 'running',
+          },
+        ),
+      ),
+    );
+    await query(atelierNord, "update pgboss.job set state = 'active' where id = $1", [
+      running.jobId,
+    ]);
+    await expect(
+      erase.execute({ organizationId: atelierNord, signal: new AbortController().signal }),
+    ).resolves.toMatchObject({ outcome: 'waiting' });
+    expect(await counts(atelierNord)).toMatchObject({ git_links: 0, jobs: 1 });
+    const waiting = await query(atelierNord, 'select erased_at from organization_deletions');
+    expect(waiting.rows).toEqual([{ erased_at: null }]);
+    expect(report).not.toHaveBeenCalled();
+    // What the job wrote before it finished is erased with the end.
+    await query(
+      atelierNord,
+      "insert into git_purged_tasks (organization_id, task_key) values ($1, 'CAD-499')",
+      [atelierNord],
+    );
+    await query(atelierNord, "update pgboss.job set state = 'completed' where id = $1", [
+      running.jobId,
+    ]);
+
     const output = await erase.execute({
       organizationId: atelierNord,
       signal: new AbortController().signal,
@@ -415,14 +448,18 @@ describe('Organization deletion of Git data', () => {
         nextCursor: 'cursor-1',
       })
       .mockResolvedValueOnce({ items: [], nextCursor: null })
-      .mockResolvedValueOnce({ items: [], nextCursor: null });
-    const recover = new RecoverDeletedOrganizations(work, { page });
+      .mockResolvedValue({ items: [], nextCursor: null });
+    const clock = { now: new Date('2027-01-02T12:00:00Z') };
+    const recover = new RecoverDeletedOrganizations(work, { page }, () => clock.now);
 
     await expect(recover.execute(new AbortController().signal)).resolves.toEqual({
+      resumed: 0,
       pages: 2,
       recorded: 1,
     });
+    // Its first erasure job is still queued: the erasure is checked again later.
     await expect(recover.execute(new AbortController().signal)).resolves.toEqual({
+      resumed: 0,
       pages: 1,
       recorded: 0,
     });
@@ -442,5 +479,44 @@ describe('Organization deletion of Git data', () => {
       [ORGANIZATION_ERASURE_QUEUE.name, 'organizationId', studioPivot],
     );
     expect(jobs.rows).toEqual([{ count: 1 }]);
+    const recovery = await query(
+      studioPivot,
+      'select cursor, last_full_scan_at, full_scan_started_at from organization_deletion_recovery',
+    );
+    expect(recovery.rows).toEqual([
+      { cursor: 'cursor-1', last_full_scan_at: clock.now, full_scan_started_at: null },
+    ]);
+
+    // The queue gave up on the first job: the next run queues a new attempt, whatever the export.
+    await query(studioPivot, "update pgboss.job set state = 'failed' where name = $1", [
+      ORGANIZATION_ERASURE_QUEUE.name,
+    ]);
+    clock.now = new Date('2027-01-02T12:10:00Z');
+    await expect(recover.execute(new AbortController().signal)).resolves.toMatchObject({
+      resumed: 1,
+    });
+    const attempts = await query(
+      studioPivot,
+      'select erasure_attempts, erasure_next_attempt_at from organization_deletions',
+    );
+    expect(attempts.rows).toEqual([
+      { erasure_attempts: 1, erasure_next_attempt_at: new Date('2027-01-02T12:20:00Z') },
+    ]);
+    const queued = await query(
+      studioPivot,
+      `select state, count(*)::int as count from pgboss.job
+        where name = $1 and lower(data ->> 'organizationId') = $2::text
+        group by state order by state`,
+      [ORGANIZATION_ERASURE_QUEUE.name, studioPivot],
+    );
+    expect(queued.rows).toEqual([
+      { state: 'created', count: 1 },
+      { state: 'failed', count: 1 },
+    ]);
+    // Not due yet: nothing more is queued.
+    clock.now = new Date('2027-01-02T12:15:00Z');
+    await expect(recover.execute(new AbortController().signal)).resolves.toMatchObject({
+      resumed: 0,
+    });
   });
 });

@@ -13,8 +13,13 @@ import type { EraseOrganizationGitDataOutput } from './erase-organization-git-da
  *
  * It erases nothing without the tombstone. It stops only when a batch finds nothing left, never
  * on a short batch, and starts no batch once its signal aborted; a failed batch rolls back alone
- * and the retry resumes from what is left. It then records the end on the tombstone, kept for good,
- * and tells operators about the signing credentials still configured for the organization.
+ * and the retry resumes from what is left.
+ *
+ * It records the end only once no job of the organization is waiting, retrying or running in a Git
+ * queue, since such a job may still write rows: while one is, the run answers `waiting` and the job
+ * is retried later (review of Cadenway/cadenway-integration-service#37). It then erases what such
+ * jobs left, records the end on the tombstone, kept for good, and tells operators about the
+ * signing credentials still configured for the organization.
  */
 export class EraseOrganizationGitData {
   // #region Constructor
@@ -36,15 +41,9 @@ export class EraseOrganizationGitData {
     signal.throwIfAborted();
     const state = await this.work.inTenant(organizationId, (store) => store.find());
     if (!state.isDeleted()) return { outcome: 'not-deleted' };
-    let batches = 0;
-    let rows = 0;
-    for (;;) {
-      signal.throwIfAborted();
-      const batch = await this.eraser.eraseBatch(organizationId);
-      if (batch.outcome === 'none-left') break;
-      batches += 1;
-      rows += batch.rows;
-    }
+    const first = await this.eraseAll(organizationId, signal);
+    if (await this.eraser.hasLiveJobs(organizationId)) return { outcome: 'waiting', ...first };
+    const rest = await this.eraseAll(organizationId, signal);
     const finished = await this.work.inTenant(organizationId, async (store) => {
       const locked = await store.lock();
       const erased = locked.finishErasure(this.now());
@@ -53,7 +52,27 @@ export class EraseOrganizationGitData {
       return true;
     });
     if (finished) this.reporter.report(organizationId);
-    return { outcome: 'erased', batches, rows };
+    return {
+      outcome: 'erased',
+      batches: first.batches + rest.batches,
+      rows: first.rows + rest.rows,
+    };
+  }
+
+  /** Runs batches until one finds nothing left, starting none once the signal aborted. */
+  private async eraseAll(
+    organizationId: string,
+    signal: AbortSignal,
+  ): Promise<{ readonly batches: number; readonly rows: number }> {
+    let batches = 0;
+    let rows = 0;
+    for (;;) {
+      signal.throwIfAborted();
+      const batch = await this.eraser.eraseBatch(organizationId);
+      if (batch.outcome === 'none-left') return { batches, rows };
+      batches += 1;
+      rows += batch.rows;
+    }
   }
   // #endregion
 }

@@ -50,6 +50,15 @@ describe('EraseOrganizationGitDataJobHandler', () => {
     await expect(handler.handle(job)).rejects.toThrow(/^Organization erasure did not complete\.$/u);
   });
 
+  it('fails a run that waits for live Git jobs, so the queue retries it', async () => {
+    const { handler, execute, job } = setup();
+    execute.mockResolvedValue({ outcome: 'waiting', batches: 0, rows: 0 });
+
+    await expect(handler.handle(job)).rejects.toThrow(
+      /^Organization erasure waits for live Git jobs\.$/u,
+    );
+  });
+
   it('starts no erasure once the job expired', async () => {
     const { handler, execute, job, controller } = setup();
     controller.abort(new Error('expired attempt'));

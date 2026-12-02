@@ -1,6 +1,9 @@
-/** Pages read and tombstones newly recorded by one run of the recovery. */
+/** Erasures resumed, pages read and tombstones newly recorded by one run of the recovery. */
 export interface RecoverDeletedOrganizationsOutput {
   // #region Properties
+  /** Unfinished erasures given a new job. */
+  readonly resumed: number;
+
   /** Pages of the export read. */
   readonly pages: number;
 

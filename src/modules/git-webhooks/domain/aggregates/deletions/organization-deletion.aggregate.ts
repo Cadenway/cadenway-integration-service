@@ -2,6 +2,12 @@ import { InvalidOrganizationDeletionError } from '../../errors/deletions/invalid
 import type { OrganizationDeletionOutcome } from '../../value-objects/deletions/organization-deletion-outcome.value-object.js';
 import type { OrganizationDeletionSnapshot } from '../../value-objects/deletions/organization-deletion-snapshot.value-object.js';
 
+/** Delay before the recovery checks an erasure again: 10 minutes, its own period. */
+const erasureCheckMs = 10 * 60 * 1000;
+
+/** Longest delay between two erasure attempts: one day. */
+const maxErasureDelayMs = 24 * 60 * 60 * 1000;
+
 /**
  * The deletion state Integration keeps for one organization, ordered by `deletionSequence`
  * ("Ordering of the deletion events" of `asyncapi/organization-service.yaml`, `@cadenway/contracts`
@@ -15,6 +21,11 @@ import type { OrganizationDeletionSnapshot } from '../../value-objects/deletions
  * - the only state effect of Integration is its inbound webhooks (the `x-consumers` entry of
  *   integration-service there): ignored from the scheduling and after the final deletion, accepted
  *   again at a cancellation.
+ *
+ * An unfinished erasure is resumed by the recovery of missed deletions, independently of its
+ * export cursor and once the queue gave up on the job: each new job is an attempt, and the next
+ * check waits 10 minutes after the first attempt, doubling up to a day, so a failing erasure does
+ * not hold back the others (review of Cadenway/cadenway-integration-service#37).
  *
  * Immutable: each transition returns the next state.
  */
@@ -36,6 +47,12 @@ export class OrganizationDeletion {
     if (snapshot.erasedAt !== null && snapshot.deletedAt === null) {
       throw new InvalidOrganizationDeletionError('invalid-state');
     }
+    if (!Number.isSafeInteger(snapshot.erasureAttempts) || snapshot.erasureAttempts < 0) {
+      throw new InvalidOrganizationDeletionError('invalid-state');
+    }
+    if (snapshot.nextErasureAttemptAt !== null && snapshot.deletedAt === null) {
+      throw new InvalidOrganizationDeletionError('invalid-state');
+    }
     this.snapshot = snapshot;
   }
   // #endregion
@@ -49,6 +66,8 @@ export class OrganizationDeletion {
       webhooksStopped: false,
       deletedAt: null,
       erasedAt: null,
+      erasureAttempts: 0,
+      nextErasureAttemptAt: null,
     });
   }
 
@@ -106,7 +125,34 @@ export class OrganizationDeletion {
   public finishErasure(at: Date): OrganizationDeletion {
     if (!this.isDeleted()) throw new InvalidOrganizationDeletionError('not-deleted');
     if (this.snapshot.erasedAt !== null) return this;
-    return new OrganizationDeletion({ ...this.snapshot, erasedAt: at });
+    return new OrganizationDeletion({ ...this.snapshot, erasedAt: at, nextErasureAttemptAt: null });
+  }
+
+  /**
+   * Records a new erasure attempt queued by the recovery at `now`, and when to check it again.
+   * Returns the attempt number, which names the new job.
+   */
+  public retryErasure(now: Date): readonly [number, OrganizationDeletion] {
+    if (!this.awaitsErasure()) throw new InvalidOrganizationDeletionError('not-deleted');
+    const attempt = this.snapshot.erasureAttempts + 1;
+    const delay = Math.min(erasureCheckMs * 2 ** Math.min(attempt - 1, 16), maxErasureDelayMs);
+    return [
+      attempt,
+      new OrganizationDeletion({
+        ...this.snapshot,
+        erasureAttempts: attempt,
+        nextErasureAttemptAt: new Date(now.getTime() + delay),
+      }),
+    ];
+  }
+
+  /** Checks a still running erasure again 10 minutes after `now`, without a new attempt. */
+  public postponeErasureCheck(now: Date): OrganizationDeletion {
+    if (!this.awaitsErasure()) throw new InvalidOrganizationDeletionError('not-deleted');
+    return new OrganizationDeletion({
+      ...this.snapshot,
+      nextErasureAttemptAt: new Date(now.getTime() + erasureCheckMs),
+    });
   }
 
   /** Applies a scheduling or a cancellation by its sequence. */

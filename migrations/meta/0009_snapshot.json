@@ -1,5 +1,5 @@
 {
-  "id": "444326b2-2dd8-4058-83a4-649a7bd32ffc",
+  "id": "e6650f29-2dd9-478d-a023-ca45807235f5",
   "prevId": "36178006-f0b5-4b50-9ab3-e80de17e2d6d",
   "version": "7",
   "dialect": "postgresql",
@@ -190,7 +190,19 @@
           "name": "cursor",
           "type": "text",
           "primaryKey": false,
-          "notNull": true
+          "notNull": false
+        },
+        "last_full_scan_at": {
+          "name": "last_full_scan_at",
+          "type": "timestamp (3) with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "full_scan_started_at": {
+          "name": "full_scan_started_at",
+          "type": "timestamp (3) with time zone",
+          "primaryKey": false,
+          "notNull": false
         },
         "updated_at": {
           "name": "updated_at",
@@ -212,7 +224,7 @@
         },
         "organization_deletion_recovery_cursor_check": {
           "name": "organization_deletion_recovery_cursor_check",
-          "value": "char_length(\"organization_deletion_recovery\".\"cursor\") between 1 and 1024"
+          "value": "\"organization_deletion_recovery\".\"cursor\" is null or char_length(\"organization_deletion_recovery\".\"cursor\") between 1 and 1024"
         }
       },
       "isRLSEnabled": false
@@ -253,6 +265,19 @@
           "primaryKey": false,
           "notNull": false
         },
+        "erasure_attempts": {
+          "name": "erasure_attempts",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "erasure_next_attempt_at": {
+          "name": "erasure_next_attempt_at",
+          "type": "timestamp (3) with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp (3) with time zone",
@@ -268,7 +293,30 @@
           "default": "now()"
         }
       },
-      "indexes": {},
+      "indexes": {
+        "organization_deletions_unfinished_erasure_index": {
+          "name": "organization_deletions_unfinished_erasure_index",
+          "columns": [
+            {
+              "expression": "erasure_next_attempt_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "first"
+            },
+            {
+              "expression": "organization_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"organization_deletions\".\"deleted_at\" is not null and \"organization_deletions\".\"erased_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
@@ -292,6 +340,10 @@
         "organization_deletions_tombstone_check": {
           "name": "organization_deletions_tombstone_check",
           "value": "(\"organization_deletions\".\"deleted_at\" is null or \"organization_deletions\".\"webhooks_stopped\") and (\"organization_deletions\".\"erased_at\" is null or \"organization_deletions\".\"deleted_at\" is not null)"
+        },
+        "organization_deletions_erasure_check": {
+          "name": "organization_deletions_erasure_check",
+          "value": "\"organization_deletions\".\"erasure_attempts\" >= 0 and (\"organization_deletions\".\"erasure_next_attempt_at\" is null or \"organization_deletions\".\"deleted_at\" is not null)"
         }
       },
       "isRLSEnabled": true

@@ -55,9 +55,9 @@ export class RecoverDeletedOrganizationsJobHandler implements OnApplicationBoots
     } catch {
       throw new Error('Deleted organization recovery did not complete.');
     }
-    if (output.recorded > 0) {
+    if (output.recorded > 0 || output.resumed > 0) {
       this.logger.log(
-        { jobId: job.id, pages: output.pages, recorded: output.recorded },
+        { jobId: job.id, pages: output.pages, recorded: output.recorded, resumed: output.resumed },
         'Missed organization deletions recorded',
       );
     }

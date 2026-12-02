@@ -75,8 +75,10 @@ export const ORGANIZATION_ERASURE_QUEUE = {
 } as const satisfies JobQueueDeclaration;
 
 /**
- * System job, every ten minutes while the organization deletion is enabled: pages the tombstone
- * export of organization-service from the stored cursor and records the deletions it lists.
+ * System job, every ten minutes while the organization deletion is enabled: queues a new attempt
+ * for each unfinished erasure the queue gave up on, then pages the tombstone export of
+ * organization-service from the stored cursor, or from its first page once a day, and records the
+ * deletions it lists.
  */
 export const DELETED_ORGANIZATIONS_RECOVERY_QUEUE = {
   name: 'integration.recover-deleted-organizations',

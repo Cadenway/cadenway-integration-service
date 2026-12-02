@@ -2,7 +2,7 @@ import {
   ListDeletedOrganizationsInternalResponse,
   listDeletedOrganizationsInternalQueryLimitMax,
 } from '@cadenway/contracts/validators/internal/organization-service';
-import type { InternalHttpClient } from '@cadenway/nest-common';
+import { type InternalHttpClient, ProblemException } from '@cadenway/nest-common';
 import { assertNoActiveTransaction } from '@cadenway/nest-common/database';
 
 import type { DeletedOrganizationPage } from '../../../application/models/deletions/deleted-organization-page.model.js';
@@ -13,7 +13,8 @@ import type { DeletedOrganizationsSource } from '../../../application/ports/outb
  * (`listDeletedOrganizationsInternal`), signed as the issuer `integration-service` for the actor
  * `{ type: 'system', id: 'integration-service' }`, without organization or scope, as the operation
  * requires. Pages hold the maximum of 100 tombstones. The response is validated against the
- * contract; any other answer fails the read with a fixed message, and the job retries.
+ * contract. A `400` for a stored cursor answers `cursor-rejected`; any other answer fails the read
+ * with a fixed message, and the job retries.
  */
 export class OrganizationDeletedOrganizations implements DeletedOrganizationsSource {
   // #region Constructor
@@ -23,7 +24,7 @@ export class OrganizationDeletedOrganizations implements DeletedOrganizationsSou
 
   // #region Methods
   /** Reads one page of tombstones after the cursor. */
-  public async page(cursor: string | null): Promise<DeletedOrganizationPage> {
+  public async page(cursor: string | null): Promise<DeletedOrganizationPage | 'cursor-rejected'> {
     assertNoActiveTransaction();
     const query = new URLSearchParams({
       limit: String(listDeletedOrganizationsInternalQueryLimitMax),
@@ -58,8 +59,13 @@ export class OrganizationDeletedOrganizations implements DeletedOrganizationsSou
         };
       }
       void response.body?.cancel().catch(() => undefined);
-    } catch {
-      // Upstream problems and validation errors can carry response data: keep them out of logs.
+    } catch (error) {
+      // A stored cursor organization-service no longer accepts sends the recovery back to the
+      // first page. Other upstream problems and validation errors can carry response data: keep
+      // them out of logs.
+      if (cursor !== null && error instanceof ProblemException && error.problem.status === 400) {
+        return 'cursor-rejected';
+      }
     }
     throw new Error('The deleted organizations export is unavailable.');
   }

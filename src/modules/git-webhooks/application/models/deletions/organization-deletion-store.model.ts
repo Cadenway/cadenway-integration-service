@@ -25,7 +25,13 @@ export interface OrganizationDeletionStore {
    */
   readonly fenceReceivers: (retire: boolean) => Promise<void>;
 
-  /** Records the erasure job of the organization once; returns whether a job was queued. */
-  readonly enqueueErasure: () => Promise<boolean>;
+  /**
+   * Records the erasure job of the organization; returns whether a job was queued. Without
+   * `attempt`, the first job, queued once; with it, the job of that attempt of the recovery.
+   */
+  readonly enqueueErasure: (attempt?: number) => Promise<boolean>;
+
+  /** Whether an erasure job of the organization is waiting, retrying or running. */
+  readonly erasureRunning: () => Promise<boolean>;
   // #endregion
 }

@@ -12,7 +12,7 @@ function setup(enabled: boolean) {
   const unschedule = vi.fn<JobScheduler['unschedule']>().mockResolvedValue(undefined);
   const execute = vi
     .fn<RecoverDeletedOrganizations['execute']>()
-    .mockResolvedValue({ pages: 1, recorded: 0 });
+    .mockResolvedValue({ resumed: 0, pages: 1, recorded: 0 });
   const handler = new RecoverDeletedOrganizationsJobHandler(
     { work },
     { schedule, unschedule },

@@ -1,4 +1,4 @@
-import type { InternalHttpClient } from '@cadenway/nest-common';
+import { type InternalHttpClient, ProblemException } from '@cadenway/nest-common';
 import { describe, expect, it, vi } from 'vitest';
 
 import { OrganizationDeletedOrganizations } from './organization-deleted-organizations.adapter.js';
@@ -55,6 +55,16 @@ describe('OrganizationDeletedOrganizations', () => {
 
     await expect(source.page(null)).resolves.toEqual({ items: [], nextCursor: null });
     expect(fetch.mock.calls[0]?.[0]).toBe('/internal/v1/deleted-organizations?limit=100');
+  });
+
+  it('answers cursor-rejected when organization-service refuses a stored cursor', async () => {
+    const invalid = new ProblemException({ status: 400, code: 'request.invalid' });
+    const { source } = setup(invalid);
+
+    await expect(source.page('stale')).resolves.toBe('cursor-rejected');
+    await expect(source.page(null)).rejects.toThrow(
+      /^The deleted organizations export is unavailable\.$/u,
+    );
   });
 
   it.each([

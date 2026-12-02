@@ -1,3 +1,4 @@
+import type { DeletedOrganizationsRecoveryState } from '../../../../models/deletions/deleted-organizations-recovery-state.model.js';
 import type { OrganizationDeletionStore } from '../../../../models/deletions/organization-deletion-store.model.js';
 
 /** Transactions of the organization deletion state and of the recovery cursor. */
@@ -12,10 +13,16 @@ export interface OrganizationDeletionUnitOfWork {
     work: (store: OrganizationDeletionStore) => Promise<T>,
   ) => Promise<T>;
 
-  /** Reads the stored cursor of the recovery of missed deletions, null before the first page. */
-  readonly readRecoveryCursor: () => Promise<string | null>;
+  /**
+   * Lists, across organizations, the tombstones whose erasure is unfinished and due for a check
+   * at `now`, those never checked first, then by their next check.
+   */
+  readonly findUnfinishedErasures: (now: Date, limit: number) => Promise<readonly string[]>;
 
-  /** Stores the cursor of the next page of the recovery. */
-  readonly saveRecoveryCursor: (cursor: string) => Promise<void>;
+  /** Reads where the recovery of missed deletions stands, all null before its first run. */
+  readonly readRecoveryState: () => Promise<DeletedOrganizationsRecoveryState>;
+
+  /** Stores where the recovery of missed deletions stands. */
+  readonly saveRecoveryState: (state: DeletedOrganizationsRecoveryState) => Promise<void>;
   // #endregion
 }
