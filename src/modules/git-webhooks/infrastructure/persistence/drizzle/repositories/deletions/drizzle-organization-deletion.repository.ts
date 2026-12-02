@@ -82,14 +82,14 @@ export class DrizzleOrganizationDeletionRepository {
   }
 
   /**
-   * Records on the state row, which `lock` created, the reconciliation generation whose pending
-   * deletions export listed the organization.
+   * Records on the state row, which `lock` created, the walk of the pending deletions export of the
+   * reconciliation that listed the organization.
    */
-  public async markListed(scope: Scope, organizationId: string, generation: number): Promise<void> {
+  public async markListed(scope: Scope, organizationId: string, listing: number): Promise<void> {
     assertTenant(scope, organizationId);
     await scope.db
       .update(organizationDeletions)
-      .set({ reconciliationListedGeneration: generation })
+      .set({ reconciliationListing: listing })
       .where(eq(organizationDeletions.organizationId, organizationId));
   }
 

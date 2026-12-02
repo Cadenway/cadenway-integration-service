@@ -35,9 +35,9 @@ export interface OrganizationDeletionStore {
   readonly erasureRunning: () => Promise<boolean>;
 
   /**
-   * Records that the pending deletions export listed the organization in the reconciliation
-   * `generation`, on its state row, which `lock` created; its step 2 then leaves it out.
+   * Records that the walk `listing` of the pending deletions export listed the organization, on
+   * its state row, which `lock` created; step 2 of that walk then leaves it out.
    */
-  readonly markListed: (generation: number) => Promise<void>;
+  readonly markListed: (listing: number) => Promise<void>;
   // #endregion
 }

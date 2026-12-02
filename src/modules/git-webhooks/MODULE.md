@@ -43,9 +43,10 @@ binding. See the [operator commands](../../../docs/development.md#git-binding-op
   `0010`. The partial index of the stops without tombstone or fence is built concurrently by the
   migrator after the migrations.
 - `organization_deletion_recovery` stores the cursor of the recovery of missed deletions, its
-  daily full scans of the export and the reconciliation generation requested and completed, with
-  the cursor of the pending deletions export and whether it reached its end; each
-  `organization_deletions` row records the generation whose export listed it.
+  daily full scans of the export and the reconciliation generation started and completed, whether
+  the next one is due, and, for the pending one, its walk of the pending deletions export with its
+  cursor and whether it reached the end, and the last organization step 2 confirmed; each
+  `organization_deletions` row records the walk that last listed it.
 
 ## API
 
@@ -105,17 +106,19 @@ each listed deletion the same way. It reads the export from its first page again
 several runs if needed, and at once when organization-service rejects the stored cursor.
 
 When a full scan reaches the end of the export, storing its end requests, in the same statement,
-a new generation of the reconciliation of the stops ("Reconciliation of the stops" of
-`asyncapi/organization-service.yaml`), which replaces one still pending. Every run then works on
-the pending generation after the tombstones, until it completes. It pages
-`GET /internal/v1/pending-organization-deletions` from the cursor stored for the generation, at
-most 20 pages a run, to `nextCursor: null`, marks each listed organization as listed in the
-generation and applies each listed scheduling whose sequence is greater than the applied one as a
-missed scheduling, recording its `deleteAt` and sequence; a rejected cursor restarts the export
-within the generation. Only once the export reached its end in the generation, it reads
-`POST /internal/v1/organization-deletion-states/lookup`, 100 organizations a call, for every stop the
-export did not list in the generation, without tombstone or fence, a stop without recorded
-`deleteAt` included, then records the generation completed. Each
+a reconciliation of the stops ("Reconciliation of the stops" of
+`asyncapi/organization-service.yaml`): a new generation starts at once when none is pending;
+otherwise the next one is marked due and starts when the pending one completes, so a long walk is
+never reset. Every run then works on the pending generation after the tombstones, until it
+completes. It pages `GET /internal/v1/pending-organization-deletions` from the cursor stored for
+the current walk of the export, at most 20 pages a run, to `nextCursor: null`, marks each listed
+organization with that walk and applies each listed scheduling whose sequence is greater than the
+applied one as a missed scheduling, recording its `deleteAt` and sequence; a rejected cursor starts
+a new walk from the first page, whose marks alone count. Only once the walk reached the end of the
+export, it reads `POST /internal/v1/organization-deletion-states/lookup`, 100 organizations a call
+and at most 20 calls a run, from the last organization it confirmed, for every stop the walk did
+not list, without tombstone or fence, a stop without recorded `deleteAt` included; the generation
+completes when it reaches the last stop. Each
 answer is applied in the tenant transaction of its organization under the deletion lock, against
 the sequence held then: `active` with a sequence at least the applied one releases the stop and
 records that sequence as the cancellation; a newer `pending-deletion` is applied as its scheduling;
@@ -123,10 +126,10 @@ records that sequence as the cancellation; a newer `pending-deletion` is applied
 `organization.deleted.v1` or the tombstone export bring. Any other answer keeps the stop and records
 nothing; `unknown` is logged as an anomaly. Both reads go out as the system actor
 `integration-service`; a failed read, a `404` or `503` included, keeps the stops left, is logged,
-and leaves the generation pending for the next run. Progress and completion are stored only while
-the generation is still the one requested, so an overlapping run never erases a newer request nor
-overwrites its cursor. Each release is logged as a warning with the organization id as soon as it
-commits.
+and leaves the generation pending for the next run, which goes on from the stored cursors. Each
+page and each batch stores its progress only while the stored progress is still the one the run
+read, so an overlapping run never erases a newer request nor moves a cursor back. Each release is
+logged as a warning with the organization id as soon as it commits.
 
 Rollout: Keep `GIT_LINK_EVENTS_ENABLED` off during any deployment where this release and an earlier
 one both run, during the GitOps agent's rolling replacement as during a rollback: a worker of an

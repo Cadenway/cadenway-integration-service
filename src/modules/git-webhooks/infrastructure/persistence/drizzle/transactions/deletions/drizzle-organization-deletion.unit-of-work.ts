@@ -4,7 +4,7 @@ import type {
   SystemTransactionRunner,
   TenantTransactionRunner,
 } from '@cadenway/nest-common/database';
-import { and, eq, gt, isNotNull, isNull, lt, lte, or, sql } from 'drizzle-orm';
+import { and, eq, gt, isNotNull, isNull, lte, or, type SQL, sql } from 'drizzle-orm';
 
 import type { DeletedOrganizationsRecoveryState } from '../../../../../application/models/deletions/deleted-organizations-recovery-state.model.js';
 import type { OrganizationDeletionStore } from '../../../../../application/models/deletions/organization-deletion-store.model.js';
@@ -53,7 +53,7 @@ export class DrizzleOrganizationDeletionUnitOfWork implements OrganizationDeleti
           fenceReceivers: (retire) => this.deletions.fenceReceivers(scope, organizationId, retire),
           enqueueErasure: (attempt) => this.erasures.enqueue(scope, attempt),
           erasureRunning: () => this.erasures.isRunning(scope),
-          markListed: (generation) => this.deletions.markListed(scope, organizationId, generation),
+          markListed: (listing) => this.deletions.markListed(scope, organizationId, listing),
         });
       });
     if (current !== undefined) return run();
@@ -98,13 +98,13 @@ export class DrizzleOrganizationDeletionUnitOfWork implements OrganizationDeleti
 
   /**
    * Lists the stops without tombstone or fence by ascending organization after `after`, through
-   * their partial index, leaving out those listed in `generation`. Reads without lock: the recovery
+   * their partial index, leaving out those the walk `listing` listed. Reads without lock: the recovery
    * locks each one in its tenant transaction and checks it again.
    */
   public findStops(
     after: string | null,
     limit: number,
-    generation: number,
+    listing: number,
   ): Promise<readonly string[]> {
     return this.system.run(
       async (scope) => {
@@ -116,7 +116,7 @@ export class DrizzleOrganizationDeletionUnitOfWork implements OrganizationDeleti
               eq(organizationDeletions.webhooksStopped, true),
               isNull(organizationDeletions.deletedAt),
               eq(organizationDeletions.finalDeletionObserved, false),
-              sql`${organizationDeletions.reconciliationListedGeneration} is distinct from ${generation}`,
+              sql`${organizationDeletions.reconciliationListing} is distinct from ${listing}`,
               after === null ? undefined : gt(organizationDeletions.organizationId, after),
             ),
           )
@@ -165,41 +165,65 @@ export class DrizzleOrganizationDeletionUnitOfWork implements OrganizationDeleti
   }
 
   /**
-   * Stores the end of a full scan and requests the next reconciliation generation in one upsert:
-   * the generation is incremented and its export starts from its first page.
+   * Stores the end of a full scan and requests a reconciliation in one upsert: with none pending,
+   * the next generation starts with a new walk from the first page; with one pending, its progress
+   * is kept and the next one is marked due.
    */
   public completeFullScan(state: DeletedOrganizationsRecoveryState): Promise<void> {
+    const recovery = organizationDeletionRecovery;
+    const pending = sql`${recovery.reconciliationGeneration} > ${recovery.reconciledGeneration}`;
+    const keepOr = (kept: SQL, started: SQL): SQL =>
+      sql`case when ${pending} then ${kept} else ${started} end`;
     return this.system.run(async (scope) => {
       const values = {
         cursor: state.cursor,
         lastFullScanAt: state.lastFullScanAt,
         fullScanStartedAt: state.fullScanStartedAt,
-        reconciliationCursor: null,
-        reconciliationExportComplete: false,
       };
       await scope.db
-        .insert(organizationDeletionRecovery)
-        .values({ singleton: true, ...values, reconciliationGeneration: 1 })
+        .insert(recovery)
+        .values({
+          singleton: true,
+          ...values,
+          reconciliationGeneration: 1,
+          reconciliationListing: 1,
+        })
         .onConflictDoUpdate({
-          target: organizationDeletionRecovery.singleton,
+          target: recovery.singleton,
           set: {
             ...values,
-            reconciliationGeneration: sql`${organizationDeletionRecovery.reconciliationGeneration} + 1`,
+            reconciliationGeneration: keepOr(
+              sql`${recovery.reconciliationGeneration}`,
+              sql`${recovery.reconciliationGeneration} + 1`,
+            ),
+            reconciliationListing: keepOr(
+              sql`${recovery.reconciliationListing}`,
+              sql`${recovery.reconciliationListing} + 1`,
+            ),
+            reconciliationDue: keepOr(sql`true`, sql`false`),
+            reconciliationCursor: keepOr(sql`${recovery.reconciliationCursor}`, sql`null`),
+            reconciliationExportComplete: keepOr(
+              sql`${recovery.reconciliationExportComplete}`,
+              sql`false`,
+            ),
+            reconciliationStopCursor: keepOr(sql`${recovery.reconciliationStopCursor}`, sql`null`),
             updatedAt: sql`now()`,
           },
         });
     });
   }
 
-  /** Reads the generation requested and not completed, with its progress, or null. */
+  /** Reads the generation started and not completed, with its progress, or null. */
   public readReconciliation(): Promise<StopReconciliationProgress | null> {
     return this.system.run(
       async (scope) => {
         const rows = await scope.db
           .select({
             generation: organizationDeletionRecovery.reconciliationGeneration,
+            listing: organizationDeletionRecovery.reconciliationListing,
             cursor: organizationDeletionRecovery.reconciliationCursor,
             exportComplete: organizationDeletionRecovery.reconciliationExportComplete,
+            stopCursor: organizationDeletionRecovery.reconciliationStopCursor,
           })
           .from(organizationDeletionRecovery)
           .where(
@@ -215,46 +239,61 @@ export class DrizzleOrganizationDeletionUnitOfWork implements OrganizationDeleti
     );
   }
 
-  /** Stores the progress only while its generation is the one requested and not completed. */
-  public saveReconciliation(progress: StopReconciliationProgress): Promise<boolean> {
+  /** Replaces the stored progress `previous` with `next` while it is still stored. */
+  public saveReconciliation(
+    previous: StopReconciliationProgress,
+    next: StopReconciliationProgress,
+  ): Promise<boolean> {
     return this.system.run(async (scope) => {
       const rows = await scope.db
         .update(organizationDeletionRecovery)
         .set({
-          reconciliationCursor: progress.cursor,
-          reconciliationExportComplete: progress.exportComplete,
+          reconciliationListing: next.listing,
+          reconciliationCursor: next.cursor,
+          reconciliationExportComplete: next.exportComplete,
+          reconciliationStopCursor: next.stopCursor,
           updatedAt: sql`now()`,
         })
-        .where(
-          and(
-            eq(organizationDeletionRecovery.reconciliationGeneration, progress.generation),
-            lt(organizationDeletionRecovery.reconciledGeneration, progress.generation),
-          ),
-        )
+        .where(storedProgress(previous))
         .returning({ generation: organizationDeletionRecovery.reconciliationGeneration });
       return rows.length > 0;
     });
   }
 
-  /** Records the generation completed only while it is still the one requested. */
-  public completeReconciliation(generation: number): Promise<boolean> {
+  /**
+   * Records the generation of `progress` completed while its progress is still stored, and starts
+   * the generation marked due, if any, with a new walk.
+   */
+  public completeReconciliation(progress: StopReconciliationProgress): Promise<boolean> {
+    const recovery = organizationDeletionRecovery;
     return this.system.run(async (scope) => {
       const rows = await scope.db
-        .update(organizationDeletionRecovery)
+        .update(recovery)
         .set({
-          reconciledGeneration: generation,
+          reconciledGeneration: progress.generation,
+          reconciliationGeneration: sql`case when ${recovery.reconciliationDue} then ${progress.generation + 1}::integer else ${progress.generation}::integer end`,
+          reconciliationListing: sql`case when ${recovery.reconciliationDue} then ${recovery.reconciliationListing} + 1 else ${recovery.reconciliationListing} end`,
+          reconciliationDue: false,
           reconciliationCursor: null,
+          reconciliationExportComplete: false,
+          reconciliationStopCursor: null,
           updatedAt: sql`now()`,
         })
-        .where(
-          and(
-            eq(organizationDeletionRecovery.reconciliationGeneration, generation),
-            lt(organizationDeletionRecovery.reconciledGeneration, generation),
-          ),
-        )
-        .returning({ generation: organizationDeletionRecovery.reconciledGeneration });
+        .where(storedProgress(progress))
+        .returning({ generation: recovery.reconciledGeneration });
       return rows.length > 0;
     });
   }
   // #endregion
+}
+
+/** Matches the recovery row while it still holds `progress` for a pending generation. */
+function storedProgress(progress: StopReconciliationProgress): SQL {
+  const recovery = organizationDeletionRecovery;
+  return sql`${recovery.reconciliationGeneration} = ${progress.generation}
+    and ${recovery.reconciledGeneration} < ${progress.generation}
+    and ${recovery.reconciliationListing} = ${progress.listing}
+    and ${recovery.reconciliationCursor} is not distinct from ${progress.cursor}::text
+    and ${recovery.reconciliationExportComplete} = ${progress.exportComplete}
+    and ${recovery.reconciliationStopCursor} is not distinct from ${progress.stopCursor}::uuid`;
 }

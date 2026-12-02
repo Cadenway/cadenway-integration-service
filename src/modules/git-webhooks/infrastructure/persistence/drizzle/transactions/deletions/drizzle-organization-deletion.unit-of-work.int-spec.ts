@@ -684,7 +684,8 @@ describe('Organization deletion of Git data', () => {
       await query(
         atelierNord,
         `select reconciliation_generation > reconciled_generation as pending,
-                reconciliation_cursor, reconciliation_export_complete
+                reconciliation_generation, reconciliation_listing, reconciliation_due,
+                reconciliation_cursor, reconciliation_export_complete, reconciliation_stop_cursor
            from organization_deletion_recovery`,
       )
     ).rows[0];
@@ -927,7 +928,68 @@ describe('Organization deletion of Git data', () => {
     },
   );
 
-  it('walks a pending export longer than a run over several runs, from its stored cursor', async () => {
+  it('goes on with step 2 after its last committed batch when the lookup fails partway', async () => {
+    // 150 stops that sort before the others, recorded by the system as the migrator would see them.
+    const early = Array.from(
+      { length: 150 },
+      (_, index) => `019a5f30-0000-7000-8000-${String(index).padStart(12, '0')}`,
+    );
+    const migrator = new pg.Pool({ connectionString: migrationUrl, max: 1 });
+    try {
+      const client = await migrator.connect();
+      try {
+        await client.query('begin');
+        await client.query("set local app.system_access = 'on'");
+        await client.query(
+          `insert into organization_deletions (organization_id, applied_sequence, webhooks_stopped)
+           select id, 1, true from unnest($1::uuid[]) as ids(id)`,
+          [early],
+        );
+        await client.query('commit');
+      } finally {
+        client.release();
+      }
+    } finally {
+      await migrator.end();
+    }
+    const first = reads(undefined, (organizationIds) =>
+      organizationIds.includes(early[0] ?? '')
+        ? // The early stops are unknown or still pending at the same sequence: all kept.
+          Promise.resolve({
+            items: organizationIds.slice(50).map((organizationId) => ({
+              organizationId,
+              state: { status: 'pending-deletion' as const, sequence: 1, deleteAt },
+            })),
+            unknown: organizationIds.slice(0, 50),
+          })
+        : Promise.reject(new Error('The organization deletion states lookup is unavailable.')),
+    );
+
+    await expect(fullScan(first, reporter())).resolves.toMatchObject({
+      reconciliation: 'failed',
+    });
+    expect(first.lookup).toHaveBeenCalledTimes(2);
+    expect(await reconciliation()).toMatchObject({
+      pending: true,
+      reconciliation_export_complete: true,
+      reconciliation_stop_cursor: early[99],
+    });
+
+    const retry = reads();
+    await expect(nextRun(retry, reporter())).resolves.toMatchObject({
+      reconciliation: 'complete',
+    });
+    const looked = retry.lookup.mock.calls.flat(2);
+    expect(looked[0]).toBe(early[100]);
+    expect(looked).not.toContain(early[99]);
+    expect(looked).toContain(unknownStop);
+    expect(await reconciliation()).toMatchObject({
+      pending: false,
+      reconciliation_stop_cursor: null,
+    });
+  });
+
+  it('walks a pending export longer than a run over several runs, from its stored cursor, finishing it before the next generation', async () => {
     const states = reads(
       (cursor) => {
         const index = cursor === null ? 0 : Number(cursor);
@@ -947,20 +1009,34 @@ describe('Organization deletion of Git data', () => {
     });
     expect(states.page).toHaveBeenCalledTimes(20);
     expect(states.lookup).not.toHaveBeenCalled();
-    expect(await reconciliation()).toMatchObject({
+    const walking = await reconciliation();
+    expect(walking).toMatchObject({
       pending: true,
       reconciliation_cursor: '20',
       reconciliation_export_complete: false,
     });
 
-    await expect(nextRun(states, reporter())).resolves.toMatchObject({
+    // Another full scan ends meanwhile: the walk keeps its cursor and the next generation is due.
+    await expect(fullScan(states, reporter())).resolves.toMatchObject({
       reconciliation: 'complete',
     });
     expect(states.page.mock.calls.slice(20)).toEqual([['20'], ['21'], ['22'], ['23'], ['24']]);
-    // The stop listed by the first run of the generation is not looked up.
+    // The stop listed by the first run of the walk is not looked up.
     const looked = states.lookup.mock.calls.flat(2);
     expect(looked).toContain(unknownStop);
     expect(looked).not.toContain(missedScheduling);
-    expect(await reconciliation()).toMatchObject({ pending: false });
+    // The generation due started with a new walk from the first page.
+    expect(await reconciliation()).toMatchObject({
+      pending: true,
+      reconciliation_generation: Number(walking?.reconciliation_generation) + 1,
+      reconciliation_listing: Number(walking?.reconciliation_listing) + 1,
+      reconciliation_due: false,
+      reconciliation_cursor: null,
+      reconciliation_export_complete: false,
+    });
+    await expect(nextRun(states, reporter())).resolves.toMatchObject({
+      reconciliation: 'in-progress',
+    });
+    expect(states.page.mock.calls.at(25)).toEqual([null]);
   });
 });

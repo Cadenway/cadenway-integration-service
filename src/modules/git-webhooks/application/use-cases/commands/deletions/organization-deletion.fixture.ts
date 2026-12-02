@@ -30,15 +30,18 @@ export class InMemoryOrganizationDeletions implements OrganizationDeletionUnitOf
     fullScanStartedAt: null,
   };
 
-  /** Stored reconciliation generations and the progress of the one requested. */
+  /** Stored reconciliation generations and the progress of the one started. */
   public reconciliation = {
     requested: 0,
     completed: 0,
+    due: false,
+    listing: 0,
     cursor: null as string | null,
     exportComplete: false,
+    stopCursor: null as string | null,
   };
 
-  /** The reconciliation generation whose pending export listed each organization. */
+  /** The walk of the pending export that last listed each organization. */
   public readonly listed = new Map<string, number>();
   // #endregion
 
@@ -73,8 +76,8 @@ export class InMemoryOrganizationDeletions implements OrganizationDeletionUnitOf
         return Promise.resolve(queued);
       },
       erasureRunning: () => Promise.resolve(this.running.has(organizationId)),
-      markListed: (generation) => {
-        listed = generation;
+      markListed: (listing) => {
+        listed = listing;
         return Promise.resolve();
       },
     });
@@ -105,17 +108,17 @@ export class InMemoryOrganizationDeletions implements OrganizationDeletionUnitOf
 
   /**
    * Lists the stops without tombstone or fence by ascending organization after `after`, leaving
-   * out those listed in `generation`.
+   * out those the walk `listing` listed.
    */
   public findStops(
     after: string | null,
     limit: number,
-    generation: number,
+    listing: number,
   ): Promise<readonly string[]> {
     const stops = [...this.states.values()]
       .filter((state) => state.awaitsReconciliation())
       .map((state) => state.snapshot.organizationId)
-      .filter((organizationId) => this.listed.get(organizationId) !== generation)
+      .filter((organizationId) => this.listed.get(organizationId) !== listing)
       .filter((organizationId) => after === null || organizationId > after)
       .sort();
     return Promise.resolve(stops.slice(0, limit));
@@ -132,46 +135,87 @@ export class InMemoryOrganizationDeletions implements OrganizationDeletionUnitOf
     return Promise.resolve();
   }
 
-  /** Stores the recovery state and requests the next reconciliation generation. */
+  /**
+   * Stores the recovery state and starts the next reconciliation generation, or marks it due while
+   * one is pending.
+   */
   public completeFullScan(state: DeletedOrganizationsRecoveryState): Promise<void> {
     this.recovery = state;
-    this.reconciliation = {
-      ...this.reconciliation,
-      requested: this.reconciliation.requested + 1,
-      cursor: null,
-      exportComplete: false,
-    };
+    const current = this.reconciliation;
+    this.reconciliation =
+      current.requested > current.completed
+        ? { ...current, due: true }
+        : this.started(current.requested + 1, current.listing + 1);
     return Promise.resolve();
   }
 
   /** Reads the pending reconciliation. */
   public readReconciliation(): Promise<StopReconciliationProgress | null> {
-    const { requested, completed, cursor, exportComplete } = this.reconciliation;
+    const { requested, completed, listing, cursor, exportComplete, stopCursor } =
+      this.reconciliation;
     return Promise.resolve(
-      requested > completed ? { generation: requested, cursor, exportComplete } : null,
+      requested > completed
+        ? { generation: requested, listing, cursor, exportComplete, stopCursor }
+        : null,
     );
   }
 
-  /** Stores the progress while its generation is the one requested. */
-  public saveReconciliation(progress: StopReconciliationProgress): Promise<boolean> {
-    const { requested, completed } = this.reconciliation;
-    if (requested !== progress.generation || completed >= progress.generation) {
-      return Promise.resolve(false);
-    }
+  /** Replaces the stored progress `previous` with `next` while it is still stored. */
+  public saveReconciliation(
+    previous: StopReconciliationProgress,
+    next: StopReconciliationProgress,
+  ): Promise<boolean> {
+    if (!this.holds(previous)) return Promise.resolve(false);
     this.reconciliation = {
       ...this.reconciliation,
-      cursor: progress.cursor,
-      exportComplete: progress.exportComplete,
+      listing: next.listing,
+      cursor: next.cursor,
+      exportComplete: next.exportComplete,
+      stopCursor: next.stopCursor,
     };
     return Promise.resolve(true);
   }
 
-  /** Records the generation completed while it is the one requested. */
-  public completeReconciliation(generation: number): Promise<boolean> {
-    const { requested, completed } = this.reconciliation;
-    if (requested !== generation || completed >= generation) return Promise.resolve(false);
-    this.reconciliation = { ...this.reconciliation, completed: generation, cursor: null };
+  /** Completes the generation of `progress` while it is stored, starting the one due. */
+  public completeReconciliation(progress: StopReconciliationProgress): Promise<boolean> {
+    if (!this.holds(progress)) return Promise.resolve(false);
+    const { due, listing } = this.reconciliation;
+    this.reconciliation = due
+      ? { ...this.started(progress.generation + 1, listing + 1), completed: progress.generation }
+      : {
+          ...this.started(progress.generation, listing),
+          completed: progress.generation,
+        };
     return Promise.resolve(true);
+  }
+
+  /** A generation started with a new walk from the first page. */
+  private started(
+    requested: number,
+    listing: number,
+  ): InMemoryOrganizationDeletions['reconciliation'] {
+    return {
+      requested,
+      completed: this.reconciliation.completed,
+      due: false,
+      listing,
+      cursor: null,
+      exportComplete: false,
+      stopCursor: null,
+    };
+  }
+
+  /** Whether the stored progress is `progress`. */
+  private holds(progress: StopReconciliationProgress): boolean {
+    const stored = this.reconciliation;
+    return (
+      stored.requested === progress.generation &&
+      stored.completed < progress.generation &&
+      stored.listing === progress.listing &&
+      stored.cursor === progress.cursor &&
+      stored.exportComplete === progress.exportComplete &&
+      stored.stopCursor === progress.stopCursor
+    );
   }
   // #endregion
 }

@@ -144,9 +144,10 @@ unfinished and whose jobs the queue gave up on, spacing the attempts of each fro
 a day, then reads the export from its cursor. Once a day it reads the export again from its first
 page, and a cursor organization-service rejects starts that scan at once. Each full scan that
 reaches its end requests a reconciliation of the stops of the inbound webhooks with the pending
-deletions export and the deletion state lookup of organization-service; every run works on it,
-at most 20 export pages at a time, until it completes, so a failed read is retried ten minutes
-later (see the module's `MODULE.md`). An erasure records its end only once no job of the
+deletions export and the deletion state lookup of organization-service, started at once or, while
+one is pending, once it completes; every run works on it, at most 20 export pages and 20 lookups
+at a time, from its stored cursors until it completes, so a failed read is retried ten minutes later
+(see the module's `MODULE.md`). An erasure records its end only once no job of the
 organization is waiting, retrying or running in a Git queue.
 
 Migration `0010_organization_deletion_reconciliation` only adds columns, each nullable or with a

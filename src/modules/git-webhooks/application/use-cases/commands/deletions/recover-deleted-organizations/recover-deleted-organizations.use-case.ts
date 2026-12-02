@@ -1,5 +1,4 @@
 import type { StopReconciliationOutcome } from '../../../../../domain/value-objects/deletions/stop-reconciliation-outcome.value-object.js';
-import type { OrganizationDeletionStates } from '../../../../models/deletions/organization-deletion-states.model.js';
 import type { PendingOrganizationDeletionPage } from '../../../../models/deletions/pending-organization-deletion-page.model.js';
 import type { StopReconciliationProgress } from '../../../../models/deletions/stop-reconciliation-progress.model.js';
 import type { DeletedOrganizationsSource } from '../../../../ports/outbound/organizations/deletions/deleted-organizations-source.port.js';
@@ -22,6 +21,9 @@ const fullScanIntervalMs = 24 * 60 * 60 * 1000;
  * from the stored cursor of the same generation.
  */
 const maxPendingPagesPerRun = 20;
+
+/** State lookups one run makes at most; the next run goes on from the stored cursor. */
+const maxLookupsPerRun = 20;
 
 /** Organizations of one state lookup, the most the operation accepts. */
 const lookupBatch = 100;
@@ -53,27 +55,30 @@ type Reconciliation = Pick<
  * Cadenway/cadenway-integration-service#37).
  *
  * When a full scan reaches the end of the export, storing its end requests, in the same statement,
- * a new generation of the reconciliation of the stops ("Reconciliation of the stops" of
- * `asyncapi/organization-service.yaml`, `@cadenway/contracts` 0.57.0), which replaces one still
- * pending. Every run then works on the pending generation, after the tombstones, until it
- * completes. The consumers of the three events are subscribed before, as the durables exist
- * whenever the recovery is scheduled.
+ * a reconciliation of the stops ("Reconciliation of the stops" of
+ * `asyncapi/organization-service.yaml`, `@cadenway/contracts` 0.57.0): a new generation starts at
+ * once when none is pending; otherwise one is marked due and starts when the pending one
+ * completes, so a long walk is never reset. Every run then works on the pending generation, after
+ * the tombstones, until it completes. The consumers of the three events are subscribed before, as
+ * the durables exist whenever the recovery is scheduled.
  *
  * 1. The pending deletions export is paged from its stored cursor, at most 20 pages a run, to its
- *    end; each listed organization is marked as listed in the generation and its scheduling is
- *    applied as a missed `organization.deletion-scheduled.v1` when newer, in one tenant
- *    transaction. A cursor the export rejects restarts it within the generation.
- * 2. Only once that export reached its end in the generation, every stop it did not list, without
- *    tombstone or fence, is confirmed with the state lookup, 100 organizations a call; each answer
- *    is applied in the tenant transaction of its organization, under the deletion lock, against
- *    the state held then (`OrganizationDeletion.reconcileStop`), so an event applied meanwhile
- *    wins. Only then is the generation recorded as completed.
+ *    end; each listed organization is marked with the current walk and its scheduling is applied
+ *    as a missed `organization.deletion-scheduled.v1` when newer, in one tenant transaction. A
+ *    cursor the export rejects starts a new walk from the first page, whose marks alone count.
+ * 2. Only once the walk reached the end of the export, every stop it did not list, without
+ *    tombstone or fence, is confirmed with the state lookup, 100 organizations a call and at most
+ *    20 calls a run, from the last organization confirmed; each answer is applied in the tenant
+ *    transaction of its organization, under the deletion lock, against the state held then
+ *    (`OrganizationDeletion.reconcileStop`), so an event applied meanwhile wins. The generation
+ *    completes when step 2 reaches the last stop.
  *
- * Progress and completion are stored only while the generation is still the one requested, so an
- * overlapping run never erases a newer request nor overwrites its cursor. A read that fails, a
- * `404` or `503` included, keeps the stops left, records nothing more and is reported; the
- * generation stays pending and the next run tries again. An `unknown` organization keeps its stop
- * and is reported as an anomaly. Each release is reported as soon as it commits.
+ * Each page and each batch stores its progress only while the stored progress is still the one
+ * the run read, so an overlapping run never erases a newer request nor moves a cursor back. A read
+ * that fails, a `404` or `503` included, keeps the stops left, records nothing more and is
+ * reported; the generation stays pending and the next run goes on from the stored cursors. An
+ * `unknown` organization keeps its stop and is reported as an anomaly. Each release is reported as
+ * soon as it commits.
  */
 export class RecoverDeletedOrganizations {
   // #region Constructor
@@ -159,112 +164,110 @@ export class RecoverDeletedOrganizations {
 
   /**
    * Works on the pending reconciliation, if any: step 1 from its stored cursor, at most
-   * `maxPendingPagesPerRun` pages, then step 2 once the export reached its end in this generation.
-   * Each page's progress is stored only while the generation is still the one requested.
+   * `maxPendingPagesPerRun` pages, then step 2 from its stored confirmation cursor, at most
+   * `maxLookupsPerRun` lookups, once the walk reached the end of the export. Each page and each
+   * batch commits its progress only while the stored progress is still the one this run read.
    */
   private async reconcileStops(signal: AbortSignal): Promise<Reconciliation> {
     let progress = await this.work.readReconciliation();
     let scheduled = 0;
+    const released: string[] = [];
+    let rescheduled = 0;
+    let fenced = 0;
     const result = (reconciliation: Reconciliation['reconciliation']): Reconciliation => ({
       reconciliation,
       scheduled,
-      released: [],
-      rescheduled: 0,
-      fenced: 0,
+      released,
+      rescheduled,
+      fenced,
     });
     if (progress === null) return result('not-run');
     let pages = 0;
     while (!progress.exportComplete) {
       signal.throwIfAborted();
       if (pages === maxPendingPagesPerRun) return result('in-progress');
-      const { cursor, generation } = progress;
-      const page = await this.read('pending-deletions', () => this.states.page(cursor));
+      const current: StopReconciliationProgress = progress;
+      const page = await this.read('pending-deletions', () => this.states.page(current.cursor));
       if (page === null) return result('failed');
       pages += 1;
       let next: StopReconciliationProgress;
       if (page === 'cursor-rejected') {
-        next = { ...progress, cursor: null };
+        // A new walk from the first page: the marks of the abandoned one no longer count.
+        next = { ...current, listing: current.listing + 1, cursor: null };
       } else {
         for (const item of page.items) {
           signal.throwIfAborted();
-          if (await this.applyPendingScheduling(item, generation)) scheduled += 1;
+          if (await this.applyPendingScheduling(item, current.listing)) scheduled += 1;
         }
         next =
           page.nextCursor === null
-            ? { ...progress, cursor: null, exportComplete: true }
-            : { ...progress, cursor: page.nextCursor };
+            ? { ...current, cursor: null, exportComplete: true }
+            : { ...current, cursor: page.nextCursor };
       }
-      // A newer generation replaced this one: the next run works on it.
-      if (!(await this.work.saveReconciliation(next))) return result('in-progress');
+      // An overlapping run moved the progress: it goes on alone.
+      if (!(await this.work.saveReconciliation(current, next))) return result('in-progress');
       progress = next;
     }
-    const confirmed = await this.confirmUnlistedStops(progress.generation, signal);
-    if (confirmed.reconciliation === 'complete') {
-      await this.work.completeReconciliation(progress.generation);
+    let lookups = 0;
+    for (;;) {
+      signal.throwIfAborted();
+      const current: StopReconciliationProgress = progress;
+      const stops = await this.work.findStops(current.stopCursor, lookupBatch, current.listing);
+      const last = stops.at(-1);
+      if (last === undefined) {
+        await this.work.completeReconciliation(current);
+        return result('complete');
+      }
+      if (lookups === maxLookupsPerRun) return result('in-progress');
+      const answer = await this.read('deletion-states', () => this.states.lookup(stops));
+      if (answer === null) return result('failed');
+      lookups += 1;
+      for (const organizationId of answer.unknown) this.reports.unknown(organizationId);
+      for (const { organizationId, state } of answer.items) {
+        if (!stops.includes(organizationId)) continue;
+        signal.throwIfAborted();
+        const outcome = await this.work.inTenant(
+          organizationId,
+          async (store): Promise<StopReconciliationOutcome> => {
+            const [decided, next] = (await store.lock()).reconcileStop(state);
+            if (decided !== 'kept') await store.save(next);
+            return decided;
+          },
+        );
+        if (outcome === 'released') {
+          // Reported once committed, so a later failure of the batch does not lose it.
+          this.reports.released(organizationId);
+          released.push(organizationId);
+        } else if (outcome === 'rescheduled') rescheduled += 1;
+        else if (outcome === 'fenced') fenced += 1;
+      }
+      const next: StopReconciliationProgress = { ...current, stopCursor: last };
+      if (stops.length < lookupBatch) {
+        // The last batch: the generation completes with it.
+        await this.work.completeReconciliation(current);
+        return result('complete');
+      }
+      if (!(await this.work.saveReconciliation(current, next))) return result('in-progress');
+      progress = next;
     }
-    return { scheduled, ...confirmed };
   }
 
   /**
-   * Step 1: records that the export listed the organization in this generation and applies its
-   * scheduling when its sequence is newer, as its event would, in one tenant transaction.
+   * Step 1: records that the walk `listing` listed the organization and applies its scheduling
+   * when its sequence is newer, as its event would, in one tenant transaction.
    */
   private applyPendingScheduling(
     item: PendingOrganizationDeletionPage['items'][number],
-    generation: number,
+    listing: number,
   ): Promise<boolean> {
     return this.work.inTenant(item.organizationId, async (store) => {
       const [outcome, next] = (await store.lock()).schedule(item.deletionSequence, item.deleteAt);
-      await store.markListed(generation);
+      await store.markListed(listing);
       if (outcome !== 'applied') return false;
       await store.fenceReceivers(false);
       await store.save(next);
       return true;
     });
-  }
-
-  /** Step 2: confirms, 100 at a time, every stop the export did not list in this generation. */
-  private async confirmUnlistedStops(
-    generation: number,
-    signal: AbortSignal,
-  ): Promise<Omit<Reconciliation, 'scheduled'>> {
-    const released: string[] = [];
-    let rescheduled = 0;
-    let fenced = 0;
-    let after: string | null = null;
-    for (;;) {
-      signal.throwIfAborted();
-      const stops = await this.work.findStops(after, lookupBatch, generation);
-      if (stops.length > 0) {
-        const answer: OrganizationDeletionStates | null = await this.read('deletion-states', () =>
-          this.states.lookup(stops),
-        );
-        if (answer === null) return { reconciliation: 'failed', released, rescheduled, fenced };
-        for (const organizationId of answer.unknown) this.reports.unknown(organizationId);
-        for (const { organizationId, state } of answer.items) {
-          if (!stops.includes(organizationId)) continue;
-          signal.throwIfAborted();
-          const outcome = await this.work.inTenant(
-            organizationId,
-            async (store): Promise<StopReconciliationOutcome> => {
-              const [decided, next] = (await store.lock()).reconcileStop(state);
-              if (decided !== 'kept') await store.save(next);
-              return decided;
-            },
-          );
-          if (outcome === 'released') {
-            // Reported once committed, so a later failure of the batch does not lose it.
-            this.reports.released(organizationId);
-            released.push(organizationId);
-          } else if (outcome === 'rescheduled') rescheduled += 1;
-          else if (outcome === 'fenced') fenced += 1;
-        }
-      }
-      const last = stops.at(-1);
-      if (stops.length < lookupBatch || last === undefined) break;
-      after = last;
-    }
-    return { reconciliation: 'complete', released, rescheduled, fenced };
   }
 
   /** Runs one read of organization-service; a failure is reported and answers `null`. */

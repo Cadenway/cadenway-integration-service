@@ -404,8 +404,11 @@ describe('RecoverDeletedOrganizations', () => {
     expect(work.reconciliation).toEqual({
       requested: 1,
       completed: 0,
+      due: false,
+      listing: 1,
       cursor: 'pending-1',
       exportComplete: false,
+      stopCursor: null,
     });
 
     // The next run, without a new full scan, goes on from the stored cursor and completes.
@@ -426,7 +429,7 @@ describe('RecoverDeletedOrganizations', () => {
     await expect(run()).resolves.toMatchObject(notReconciled);
   });
 
-  it('keeps the stops and the generation pending when the state lookup fails, then completes it on the next run', async () => {
+  it('resumes step 2 after the last committed batch when the state lookup fails', async () => {
     const { work, lookup, clock, run, reports, snapshot } = setup([
       { items: [], nextCursor: null },
     ]);
@@ -450,7 +453,12 @@ describe('RecoverDeletedOrganizations', () => {
     await expect(run()).resolves.toMatchObject({ reconciliation: 'failed', released: [many[0]] });
     expect(snapshot(many[100] ?? '')).toMatchObject({ webhooksStopped: true });
     expect(reports.unavailable).toHaveBeenCalledExactlyOnceWith('deletion-states');
-    expect(work.reconciliation).toMatchObject({ requested: 1, completed: 0, exportComplete: true });
+    expect(work.reconciliation).toMatchObject({
+      requested: 1,
+      completed: 0,
+      exportComplete: true,
+      stopCursor: many[99],
+    });
 
     lookup.mockResolvedValueOnce({
       items: [{ organizationId: many[100] ?? '', state: { status: 'active', sequence: 2 } }],
@@ -461,6 +469,55 @@ describe('RecoverDeletedOrganizations', () => {
       reconciliation: 'complete',
       released: [many[100]],
     });
+    // The retry starts after the batch the first run committed.
+    expect(lookup.mock.calls.at(-1)).toEqual([[many[100]]]);
+    expect(work.reconciliation).toMatchObject({ requested: 1, completed: 1, stopCursor: null });
+  });
+
+  it('bounds step 2 per run and goes on from its cursor past early unknown and unchanged stops', async () => {
+    const { work, lookup, clock, run } = setup([{ items: [], nextCursor: null }]);
+    const many = Array.from(
+      { length: 2050 },
+      (_, index) => `019a5f45-0000-7000-8000-${String(index).padStart(12, '0')}`,
+    );
+    for (const organizationId of many) {
+      work.states.set(
+        organizationId,
+        OrganizationDeletion.initial(organizationId).schedule(1, deleteAt)[1],
+      );
+    }
+    lookup.mockImplementation((organizationIds) =>
+      Promise.resolve(
+        organizationIds.includes(many[2049] ?? '')
+          ? {
+              items: [
+                { organizationId: many[2049] ?? '', state: { status: 'active', sequence: 2 } },
+              ],
+              unknown: [],
+            }
+          : {
+              // The early stops are unknown or still pending at the same sequence: all kept.
+              items: organizationIds.slice(50).map((organizationId) => ({
+                organizationId,
+                state: { status: 'pending-deletion' as const, sequence: 1, deleteAt },
+              })),
+              unknown: organizationIds.slice(0, 50),
+            },
+      ),
+    );
+
+    await expect(run()).resolves.toMatchObject({ reconciliation: 'in-progress', released: [] });
+    expect(lookup).toHaveBeenCalledTimes(20);
+    expect(work.reconciliation).toMatchObject({ completed: 0, stopCursor: many[1999] });
+
+    clock.now = new Date('2026-12-02T12:10:00Z');
+    await expect(run()).resolves.toMatchObject({
+      reconciliation: 'complete',
+      released: [many[2049]],
+    });
+    expect(lookup.mock.calls.slice(20).map(([ids]) => [ids[0], ids.length])).toEqual([
+      [many[2000], 50],
+    ]);
     expect(work.reconciliation).toMatchObject({ requested: 1, completed: 1 });
   });
 
@@ -486,49 +543,68 @@ describe('RecoverDeletedOrganizations', () => {
     expect(lookup).not.toHaveBeenCalled();
     expect(work.reconciliation).toMatchObject({ cursor: '20', exportComplete: false });
 
-    clock.now = new Date('2026-12-02T12:10:00Z');
+    // A day later, a new full scan marks the next generation due without resetting this walk.
+    clock.now = new Date('2026-12-03T12:00:00Z');
     await expect(run()).resolves.toMatchObject({ reconciliation: 'complete', scheduled: 5 });
     expect(pending.mock.calls.at(20)).toEqual(['20']);
-    // Only the stop no page of this generation listed is looked up.
+    // Only the stop no page of this walk listed is looked up.
     expect(lookup.mock.calls).toEqual([[[atelierNord]]]);
     expect(snapshot(listed[24] ?? '')).toMatchObject({ appliedSequence: 2, webhooksStopped: true });
-    expect(work.reconciliation).toMatchObject({ requested: 1, completed: 1 });
+    // The generation due starts once this one completed, with a new walk from the first page.
+    expect(work.reconciliation).toEqual({
+      requested: 2,
+      completed: 1,
+      due: false,
+      listing: 2,
+      cursor: null,
+      exportComplete: false,
+      stopCursor: null,
+    });
+    clock.now = new Date('2026-12-03T12:10:00Z');
+    await expect(run()).resolves.toMatchObject({ reconciliation: 'in-progress' });
+    expect(pending.mock.calls.at(25)).toEqual([null]);
   });
 
-  it('restarts the export of the generation when organization-service rejects its stored cursor', async () => {
-    const { work, pending, clock, run } = setup([{ items: [], nextCursor: null }]);
+  it('starts a new walk, whose marks alone count, when organization-service rejects the stored cursor', async () => {
+    const { work, pending, lookup, clock, run, stop } = setup([{ items: [], nextCursor: null }]);
+    stop(studioPivot, 1);
     pending
-      .mockResolvedValueOnce({ items: [], nextCursor: 'expired' })
+      .mockResolvedValueOnce({
+        items: [{ organizationId: studioPivot, deletionSequence: 1, deleteAt }],
+        nextCursor: 'expired',
+      })
       .mockRejectedValueOnce(
         new Error('The pending organization deletions export is unavailable.'),
       );
     await run();
-    expect(work.reconciliation).toMatchObject({ cursor: 'expired', completed: 0 });
+    expect(work.reconciliation).toMatchObject({ listing: 1, cursor: 'expired', completed: 0 });
+    expect(work.listed.get(studioPivot)).toBe(1);
 
+    // The new walk no longer lists the organization: step 2 confirms it.
     pending.mockResolvedValueOnce('cursor-rejected');
     clock.now = new Date('2026-12-02T12:10:00Z');
     await expect(run()).resolves.toMatchObject({ reconciliation: 'complete' });
     expect(pending.mock.calls.slice(2)).toEqual([['expired'], [null]]);
+    expect(lookup.mock.calls).toEqual([[[studioPivot]]]);
+    expect(work.reconciliation).toMatchObject({ listing: 2, completed: 1 });
   });
 
-  it('leaves a newer generation pending when it replaces the one a run works on', async () => {
+  it('stops without writing when an overlapping run moved the stored progress', async () => {
     const { work, pending, lookup, run } = setup([{ items: [], nextCursor: null }]);
-    pending.mockImplementationOnce(async () => {
-      // An overlapping run finishes another full scan and requests the next generation.
-      await work.completeFullScan(work.recovery);
-      return { items: [], nextCursor: null };
+    pending.mockImplementationOnce(() => {
+      // An overlapping run of the same generation stored a later cursor meanwhile.
+      work.reconciliation = { ...work.reconciliation, cursor: 'later' };
+      return Promise.resolve({ items: [], nextCursor: null });
     });
 
     await expect(run()).resolves.toMatchObject({ reconciliation: 'in-progress' });
     expect(lookup).not.toHaveBeenCalled();
-    expect(work.reconciliation).toEqual({
-      requested: 2,
+    expect(work.reconciliation).toMatchObject({
+      requested: 1,
       completed: 0,
-      cursor: null,
+      cursor: 'later',
       exportComplete: false,
     });
-    await expect(work.completeReconciliation(1)).resolves.toBe(false);
-    expect(work.reconciliation.completed).toBe(0);
   });
 
   it('reconciles nothing while no generation is pending', async () => {

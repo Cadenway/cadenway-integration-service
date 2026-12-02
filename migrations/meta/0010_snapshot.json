@@ -1,5 +1,5 @@
 {
-  "id": "b18dea46-8488-493d-9a09-32f2825ba389",
+  "id": "077c2511-ee54-4808-a396-e01517031b08",
   "prevId": "e6650f29-2dd9-478d-a023-ca45807235f5",
   "version": "7",
   "dialect": "postgresql",
@@ -218,6 +218,20 @@
           "notNull": true,
           "default": 0
         },
+        "reconciliation_due": {
+          "name": "reconciliation_due",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "reconciliation_listing": {
+          "name": "reconciliation_listing",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
         "reconciliation_cursor": {
           "name": "reconciliation_cursor",
           "type": "text",
@@ -230,6 +244,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "reconciliation_stop_cursor": {
+          "name": "reconciliation_stop_cursor",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
         },
         "updated_at": {
           "name": "updated_at",
@@ -305,8 +325,8 @@
           "primaryKey": false,
           "notNull": false
         },
-        "reconciliation_listed_generation": {
-          "name": "reconciliation_listed_generation",
+        "reconciliation_listing": {
+          "name": "reconciliation_listing",
           "type": "integer",
           "primaryKey": false,
           "notNull": false

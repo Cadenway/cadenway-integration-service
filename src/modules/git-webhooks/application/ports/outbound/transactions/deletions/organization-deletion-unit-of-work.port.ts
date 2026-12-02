@@ -23,13 +23,13 @@ export interface OrganizationDeletionUnitOfWork {
   /**
    * Lists, across organizations and by ascending id after `after` (from the first for `null`), up to
    * `limit` organizations whose webhooks a scheduling stops, with neither tombstone nor fence,
-   * whether or not the `deleteAt` of their stop was recorded, leaving out those the pending
-   * deletions export listed in `generation`.
+   * whether or not the `deleteAt` of their stop was recorded, leaving out those the walk `listing`
+   * of the pending deletions export listed.
    */
   readonly findStops: (
     after: string | null,
     limit: number,
-    generation: number,
+    listing: number,
   ) => Promise<readonly string[]>;
 
   /** Reads where the recovery of missed deletions stands, all null before its first run. */
@@ -40,7 +40,8 @@ export interface OrganizationDeletionUnitOfWork {
 
   /**
    * Stores the state of a full scan that reached the end of the export and, in the same statement,
-   * requests a new reconciliation generation, which replaces one still pending.
+   * starts a new reconciliation generation with a new walk when none is pending, or marks one due,
+   * which starts when the pending one completes, without touching its progress.
    */
   readonly completeFullScan: (state: DeletedOrganizationsRecoveryState) => Promise<void>;
 
@@ -48,15 +49,19 @@ export interface OrganizationDeletionUnitOfWork {
   readonly readReconciliation: () => Promise<StopReconciliationProgress | null>;
 
   /**
-   * Stores the progress of a pending reconciliation only while its generation is still the one
-   * requested and not completed; returns false when a newer one replaced it.
+   * Replaces the stored progress `previous` with `next` only while the stored progress is still
+   * `previous`; returns false when an overlapping run moved it, which then goes on alone.
    */
-  readonly saveReconciliation: (progress: StopReconciliationProgress) => Promise<boolean>;
+  readonly saveReconciliation: (
+    previous: StopReconciliationProgress,
+    next: StopReconciliationProgress,
+  ) => Promise<boolean>;
 
   /**
-   * Records the generation completed only while it is still the one requested; returns false when
-   * a newer one replaced it, which stays pending.
+   * Records the generation of `progress` completed only while the stored progress is still
+   * `progress`, and starts the generation marked due, if any, with a new walk; returns false when an
+   * overlapping run moved it.
    */
-  readonly completeReconciliation: (generation: number) => Promise<boolean>;
+  readonly completeReconciliation: (progress: StopReconciliationProgress) => Promise<boolean>;
   // #endregion
 }
