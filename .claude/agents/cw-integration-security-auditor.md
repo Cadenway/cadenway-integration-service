@@ -4,6 +4,7 @@ description: "Use to audit cadenway-integration-service for tenant isolation, au
 tools: Skill, Read, Grep, Glob, Bash
 model: opus
 effort: xhigh
+color: red
 ---
 
 ## Assignment and execution boundaries

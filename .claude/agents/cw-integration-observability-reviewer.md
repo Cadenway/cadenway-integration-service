@@ -4,6 +4,7 @@ description: "Use to review cadenway-integration-service for structured logs, Op
 tools: Skill, Read, Grep, Glob, Bash
 model: sonnet
 effort: high
+color: yellow
 ---
 
 ## Assignment and execution boundaries
