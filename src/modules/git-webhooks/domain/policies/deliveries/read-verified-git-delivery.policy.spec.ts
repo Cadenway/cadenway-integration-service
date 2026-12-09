@@ -28,7 +28,7 @@ const githubPullRequest = {
     merged: false,
     head: { ref: 'cad-482-ecran-connexion-sso', repo: githubRepository },
     base: { ref: 'main', repo: githubRepository },
-    title: 'feat(auth) : écran de connexion SSO unifié (CAD-482)',
+    title: 'feat(auth): unified SSO sign-in screen (CAD-482)',
     body: null,
   },
 };
@@ -54,7 +54,7 @@ const gitlabNewBranch = {
   before: '0'.repeat(40),
   after: 'a'.repeat(40),
   ref: 'refs/heads/cad-479-limite-debit-jetons',
-  commits: [{ message: 'CAD-482 : squelette de l’écran SSO' }],
+  commits: [{ message: 'CAD-482: SSO screen skeleton' }],
 };
 const gitlabMergeRequest = {
   object_kind: 'merge_request',
@@ -67,7 +67,7 @@ const gitlabMergeRequest = {
     source_project_id: 701,
     target_project_id: 701,
     source_branch: 'rotation-cles',
-    title: 'Rotation automatique des clés (CAD-466)',
+    title: 'Automatic key rotation (CAD-466)',
     description: null,
     last_commit: { message: 'Prend en charge CAD-482' },
   },
@@ -300,7 +300,7 @@ describe('readVerifiedGitDelivery', () => {
       ref_type: 'branch',
       ref: 'cad-482-ecran-connexion-sso',
     },
-    { ...githubCreate, ref: 'sans-reference' },
+    { ...githubCreate, ref: 'no-reference' },
   ])('ignores bound GitHub deliveries without a supported action and exact reference', (body) => {
     expect(readVerifiedGitDelivery(githubBinding, body)).toEqual({ kind: 'ignored' });
   });

@@ -49,7 +49,7 @@ const gitlabMergeRequest = {
   source_branch: 'cad-482-sso',
   source_project_id: 701,
   target_project_id: 701,
-  title: 'CAD-482 écran de connexion',
+  title: 'CAD-482 sign-in screen',
   state: 'opened',
 };
 const gitlabCompleted = {

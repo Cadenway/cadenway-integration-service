@@ -20,10 +20,10 @@ export const GitTaskStatusActionProvider = {
 export type GitTaskActionResourceId = string;
 
 /**
- * Key of a task status, in the order of the workflow: `triage` ("À trier"), `backlog` ("À
- * planifier"), `todo` ("À faire"), `progress` ("En cours"), `review` ("En revue"), `testing`
- * ("En validation"), `waiting` ("En attente"), `blocked` ("Bloqué"), `done` ("Terminé") and
- * `cancelled` ("Annulé"). `STATUS_KEYS` of `@cadenway/contracts`; a space renames or hides a
+ * Key of a task status, in the order of the workflow: `triage` ("To triage"), `backlog` ("To
+ * plan"), `todo` ("To do"), `progress` ("In progress"), `review` ("In review"), `testing`
+ * ("In testing"), `waiting` ("Waiting"), `blocked` ("Blocked"), `done` ("Done") and
+ * `cancelled` ("Cancelled"). `STATUS_KEYS` of `@cadenway/contracts`; a space renames or hides a
  * status, it never adds or removes a key.
  */
 export type StatusKey = (typeof StatusKey)[keyof typeof StatusKey];

@@ -4,14 +4,14 @@ import { describe, expect, it } from 'vitest';
 
 import { verifyGitHubWebhook, verifyGitLabWebhook } from './git-webhook-signature.adapter.js';
 
-const rawBody = Buffer.from('{\r\n  "project": "Dépôt 🚀"\r\n}\n');
-const rawBodyDigest = 'fb877eb137e0d0485851c7ed62a576edd90850a18f07509788dd3b68e8226ff2';
+const rawBody = Buffer.from('{\r\n  "project": "Repository 🚀"\r\n}\n');
+const rawBodyDigest = '8633f3cd661307624e47036900c32deefc39a3247a0ab970d1048f5b7472546b';
 const gitLabFixtureKey = Buffer.alloc(32, 0xa8);
 const gitLabFixture = {
   rawBody,
   deliveryId: '0ac042a6-88d9-4e1e-bef2-109fdb000001',
   timestamp: '1760000000',
-  signature: 'v1,PD3Uk4SaZ7ZzeYiVwdBMHJTo16TLwHnB5QUCyMJ/F2w=',
+  signature: 'v1,wCjK/yORRl9Ttl8iQcR3GjSJ9UCDn8EMp2HkrReBrN4=',
   signingToken: `whsec_${gitLabFixtureKey.toString('base64')}`,
   currentUnixSeconds: 1_760_000_000,
 };
@@ -32,7 +32,7 @@ describe('GitHub signature', () => {
     const signature = `sha256=${createHmac('sha256', fixtureSecret).update(rawBody).digest('hex')}`;
     const frame = Buffer.concat([Buffer.from('prefix'), rawBody, Buffer.from('suffix')]);
     const payload = frame.subarray(6, 6 + rawBody.byteLength);
-    const reserialized = Buffer.from('{"project":"Dépôt 🚀"}');
+    const reserialized = Buffer.from('{"project":"Repository 🚀"}');
 
     expect(verifyGitHubWebhook(payload, signature, fixtureSecret)).toBe(rawBodyDigest);
     expect(verifyGitHubWebhook(reserialized, signature, fixtureSecret)).toBeNull();
@@ -77,7 +77,10 @@ describe('GitLab signature', () => {
     ).toBeNull();
     expect(verifyGitLabWebhook({ ...gitLabFixture, timestamp: '1760000001' })).toBeNull();
     expect(
-      verifyGitLabWebhook({ ...gitLabFixture, rawBody: Buffer.from('{"project":"Dépôt 🚀"}') }),
+      verifyGitLabWebhook({
+        ...gitLabFixture,
+        rawBody: Buffer.from('{"project":"Repository 🚀"}'),
+      }),
     ).toBeNull();
   });
 
@@ -142,7 +145,7 @@ describe('GitLab signature', () => {
     undefined,
     '',
     gitLabFixture.signature.replace(/^v1,/u, 'v2,'),
-    gitLabFixture.signature.replace(/w=$/u, 'x='),
+    gitLabFixture.signature.replace(/4=$/u, '5='),
     gitLabFixture.signature.replace('=', ''),
     `${gitLabFixture.signature},${gitLabFixture.signature}`,
   ])('rejects an unsupported or noncanonical signature %j', (signature) => {
