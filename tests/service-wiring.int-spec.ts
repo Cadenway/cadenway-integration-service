@@ -745,7 +745,7 @@ describe('integration-service wiring', () => {
       merged: false,
       head: { ref: 'cad-488-revision', sha, repo: repository },
       base: { ref: 'main', repo: repository },
-      title: 'Révision CAD-488',
+      title: 'Review CAD-488',
       body: null,
       updated_at: '2026-11-08T16:18:43Z',
     };
@@ -1007,7 +1007,7 @@ describe('integration-service wiring', () => {
         merged: false,
         head: { ref: branch, sha, repo: repository },
         base: { ref: 'main', repo: repository },
-        title: 'Écran de connexion (CAD-482)',
+        title: 'Sign-in screen (CAD-482)',
         body: null,
         updated_at: '2026-11-08T16:18:43Z',
       },
@@ -1209,7 +1209,7 @@ describe('integration-service wiring', () => {
         merged: false,
         head: { ref: 'cad-483-revision', repo: repository },
         base: { ref: 'main', repo: repository },
-        title: 'Révision de CAD-483 et CAD-484',
+        title: 'Review of CAD-483 and CAD-484',
         body: null,
       },
     });

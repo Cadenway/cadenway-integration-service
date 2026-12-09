@@ -20,7 +20,7 @@ GitHub and GitLab.
 
 **External systems**: GitHub and GitLab APIs; their webhooks arrive through the API gateway's public routes.
 
-**Mockup screens**: Development panel of the task detail, PR chips on rows and cards, Organisation › Intégrations, Git automations.
+**Mockup screens**: Development panel of the task detail, PR chips on rows and cards, Organization › Integrations, Git automations.
 
 ## Rules this service guards
 

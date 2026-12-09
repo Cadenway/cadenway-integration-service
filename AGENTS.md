@@ -16,7 +16,7 @@ and [Codex](.codex/README.md) for agents, skills, commands and hooks.
   before adding or changing either.
 - For product decisions, use the repository's section of the repositories document and the
   integration guide's data model. See [References](#references).
-- The mockup screens this service serves: Development panel of the task detail, PR chips on rows and cards, Organisation › Intégrations, Git automations.
+- The mockup screens this service serves: Development panel of the task detail, PR chips on rows and cards, Organization › Integrations, Git automations.
 - Use `package.json` for available scripts and versions. Keep versions in the manifest.
 
 ## What this repository is
